@@ -357,6 +357,12 @@ def fetch_series_via_api(series_asin: str, fallback_url: str) -> ScrapedSeries:
             asin = best_rel["asin"]
             title = best_prod.get("title") or asin
             position = slot_key[1] if slot_key[0] == "pos" else _parse_sequence(best_rel.get("sequence"))
+            if position is None:
+                rng = _parse_omnibus_range(
+                    best_rel.get("sequence"), title, best_prod.get("subtitle")
+                )
+                if rng:
+                    position = rng[0]
             sku = best_prod.get("sku") or ""
             raw_date = best_prod.get("release_date")
 

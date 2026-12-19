@@ -56,6 +56,12 @@ app.add_middleware(
 )
 templates = Jinja2Templates(directory="app/templates")
 templates.env.globals["app_version"] = CURRENT_VERSION
+try:
+    with open("app/static/app.js", "rb") as _f:
+        import hashlib
+        templates.env.globals["app_js_version"] = f"{CURRENT_VERSION}-{hashlib.sha256(_f.read()).hexdigest()[:8]}"
+except OSError:
+    templates.env.globals["app_js_version"] = CURRENT_VERSION
 templates.env.globals["update_status"] = get_update_status
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
@@ -1165,6 +1171,49 @@ def _watchlist_query(
     return query.order_by(Book.release_date.asc(), Series.name.asc(), Book.position.asc(), Book.id.asc())
 
 
+def _compute_watchlist_series_flags(entries: list[dict]) -> None:
+    """Annotate each watchlist entry with per-series completion flags.
+
+    A released book counts as dealt with when acknowledged or in the library, so
+    these filters work with or without Audiobookshelf sync and ignore skipped
+    extras/novellas.
+    """
+    by_series: dict[int, list[dict]] = {}
+    for entry in entries:
+        by_series.setdefault(entry["series"].id, []).append(entry)
+
+    for group in by_series.values():
+        done_flags = [bool(e["acknowledged"] or e["in_library"]) for e in group]
+        has_owned = any(done_flags)
+        needed_count = sum(1 for done in done_flags if not done)
+
+        first_entry = next((e for e in group if e["book"].position == 1), None)
+        if first_entry is None:
+            # When no book is numbered position 1 (e.g. unnumbered Publisher's Packs
+            # alongside a later numbered volume like #15), fall back to release date
+            # first so a late numbered entry isn't mistaken for the series opener.
+            first_entry = min(
+                group,
+                key=lambda e: (
+                    e["book"].release_date or datetime.date.max,
+                    e["book"].position is None,
+                    e["book"].position or 0.0,
+                    e["book"].id,
+                ),
+            )
+        first_done = bool(first_entry["acknowledged"] or first_entry["in_library"])
+
+        is_missing_1_2 = has_owned and 1 <= needed_count <= 2
+        is_missing_first = has_owned and not first_done
+        is_missing_only_first = is_missing_first and needed_count == 1
+        for entry in group:
+            entry["series_has_owned"] = has_owned
+            entry["series_needed_count"] = needed_count
+            entry["series_missing_1_2"] = is_missing_1_2
+            entry["series_missing_first"] = is_missing_first
+            entry["series_missing_only_first"] = is_missing_only_first
+
+
 @app.get("/watchlist", response_class=HTMLResponse)
 def watchlist(request: Request, user: User = Depends(get_current_user)):
     series_id_param = request.query_params.get("series_id")
@@ -1186,6 +1235,7 @@ def watchlist(request: Request, user: User = Depends(get_current_user)):
             }
             for book, series, status in rows
         ]
+        _compute_watchlist_series_flags(entries)
         unacknowledged_count = sum(1 for e in entries if not e["acknowledged"])
         abs_connected = bool(user.abs_base_url and user.abs_library_id)
         return templates.TemplateResponse(
