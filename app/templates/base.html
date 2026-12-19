@@ -283,6 +283,16 @@
       opacity: 1;
     }
     .chip-island .filter-chip * { pointer-events: none; }
+    .chip-island .filter-chip .chip-select {
+      pointer-events: auto;
+      font: inherit;
+      color: inherit;
+      background: rgba(128, 128, 128, 0.18);
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      border-radius: 0.35rem;
+      padding: 0.02rem 0.25rem;
+      cursor: pointer;
+    }
 
     /* Hairline vertical divider between chips in each island */
     .chip-island .filter-chip + .filter-chip::before {
@@ -686,7 +696,7 @@
   {% endblock %}
   {% block content %}{% endblock %}
   {% if user %}
-  <script src="/static/app.js?v={{ app_version }}" defer></script>
+  <script src="/static/app.js?v={{ app_js_version }}" defer></script>
   {% endif %}
 </body>
 </html>

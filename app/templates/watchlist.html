@@ -59,6 +59,17 @@
     </div>
   </div>
   {% endif %}
+  <div class="action-chips-wrap" style="margin-top: 0.75rem; display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
+    <span class="meta-muted" style="font-size: 0.82rem;">Series filters:</span>
+    <div class="chip-island" id="series-chip-island" role="group" aria-label="Filter by series completion">
+      <button type="button" class="filter-chip" data-series-filter="missing_1_2" aria-pressed="false" title="Show books from series where you have at least 1 book and at most N released books remain">
+        Missing 1–<select id="series-max-missing-select" class="chip-select" aria-label="Maximum missing books in series"><option value="2">2</option></select> books <span class="chip-count" id="chip-count-missing-1-2"></span>
+      </button>
+      <button type="button" class="filter-chip" data-series-filter="missing_first" aria-pressed="false" title="Show books from series where you have at least 1 book and only the first book is missing">
+        Missing first book <span class="chip-count" id="chip-count-missing-first"></span>
+      </button>
+    </div>
+  </div>
   <div class="series-table-wrap" id="watchlist-table-wrap" style="margin-top: 1rem;">
   <table class="sortable" id="watchlist-table">
     <thead>
@@ -72,7 +83,7 @@
     </thead>
     <tbody>
       {% for entry in entries %}
-      <tr data-book-id="{{ entry.book.id }}" data-series-name="{{ entry.series.name|lower }}" data-book-title="{{ entry.book.title|lower }}" data-acknowledged="{{ 'true' if entry.acknowledged else 'false' }}" data-in-library="{{ 'true' if entry.in_library else 'false' }}"{% if entry.acknowledged %} class="row-acknowledged"{% endif %}>
+      <tr data-book-id="{{ entry.book.id }}" data-series-name="{{ entry.series.name|lower }}" data-book-title="{{ entry.book.title|lower }}" data-acknowledged="{{ 'true' if entry.acknowledged else 'false' }}" data-in-library="{{ 'true' if entry.in_library else 'false' }}" data-series-has-owned="{{ 'true' if entry.series_has_owned else 'false' }}" data-series-needed-count="{{ entry.series_needed_count }}" data-series-missing-1-2="{{ 'true' if entry.series_missing_1_2 else 'false' }}" data-series-missing-first="{{ 'true' if entry.series_missing_first else 'false' }}" data-series-missing-only-first="{{ 'true' if entry.series_missing_only_first else 'false' }}"{% if entry.acknowledged %} class="row-acknowledged"{% endif %}>
         <td>
           {% if entry.book.cover_image %}
             <img class="cover-sm" src="{{ entry.book.cover_image }}" alt="">

@@ -124,8 +124,14 @@ let searchQuery = "";
 let hideAcknowledged = true;
 let watchlistLibraryFilter = "all";
 let watchlistLastStateFilter = "all";
+let watchlistMissing12 = false;
+let watchlistMissingFirst = false;
+let watchlistMaxMissing = 2;
 const WATCHLIST_LIB_FILTER_KEY = "abtracker-watchlist-library-filter";
 const WATCHLIST_LAST_STATE_FILTER_KEY = "abtracker-watchlist-last-state-filter";
+const WATCHLIST_MISSING_1_2_KEY = "abtracker-watchlist-missing-1-2";
+const WATCHLIST_MISSING_FIRST_KEY = "abtracker-watchlist-missing-first";
+const WATCHLIST_MAX_MISSING_KEY = "abtracker-watchlist-max-missing";
 
 function normalizeWatchlistFilter(filter) {
   return filter === "missing_acknowledged" ? "not_in_library_acknowledged" : filter;
@@ -159,10 +165,56 @@ function applyCombinedVisibility() {
   let countNotInLib = 0;
   let countInLibUnack = 0;
   let countMissingAck = 0;
+  let countMissing12 = 0;
+  let countMissingFirst = 0;
 
   const watchlistRows = document.querySelectorAll("#watchlist-table-wrap tbody tr");
   const isWatchlist = watchlistRows.length > 0;
   const ackTargetBookIds = [];
+
+  const neededSet = new Set();
+  if (isWatchlist) {
+    watchlistRows.forEach((el) => {
+      const seriesName = el.dataset.seriesName || el.getAttribute("data-series-name") || "";
+      const bookTitle = el.dataset.bookTitle || el.getAttribute("data-book-title") || "";
+      const searchOk = !searchQuery || Boolean(seriesName.includes(searchQuery) || bookTitle.includes(searchQuery));
+      const isAck = (el.dataset.acknowledged || el.getAttribute("data-acknowledged")) === "true";
+      const inLibAttr = el.getAttribute("data-in-library");
+      const hasLibData = inLibAttr !== null;
+      const isInLib = inLibAttr === "true";
+      const baseVisible = searchOk && (hasLibData
+        ? rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, watchlistLibraryFilter)
+        : !(hideAcknowledged && isAck));
+      if (!baseVisible) return;
+
+      const hasOwned = el.getAttribute("data-series-has-owned") === "true";
+      const isMissingFirst = el.getAttribute("data-series-missing-first") === "true";
+      const neededCount = parseInt(el.getAttribute("data-series-needed-count") || "0", 10);
+      if (hasOwned && neededCount >= 1 && (!watchlistMissingFirst || isMissingFirst)) {
+        neededSet.add(neededCount);
+      }
+    });
+  }
+  const availableOptions = neededSet.size > 0
+    ? Array.from(neededSet).sort((a, b) => a - b)
+    : [2];
+  const effectiveMaxMissing = availableOptions.filter((n) => n <= watchlistMaxMissing).pop() ?? availableOptions[0];
+  const maxSelect = document.getElementById("series-max-missing-select");
+  if (maxSelect) {
+    const existing = Array.from(maxSelect.options).map((o) => Number(o.value));
+    const sameOptions = existing.length === availableOptions.length
+      && existing.every((v, idx) => v === availableOptions[idx]);
+    if (!sameOptions) {
+      maxSelect.innerHTML = "";
+      for (const n of availableOptions) {
+        const opt = document.createElement("option");
+        opt.value = String(n);
+        opt.textContent = String(n);
+        maxSelect.appendChild(opt);
+      }
+    }
+    maxSelect.value = String(effectiveMaxMissing);
+  }
 
   document.querySelectorAll("[data-series-name]").forEach((el) => {
     const seriesName = el.dataset.seriesName || el.getAttribute("data-series-name") || "";
@@ -175,8 +227,21 @@ function applyCombinedVisibility() {
     const inLibAttr = el.getAttribute("data-in-library");
     const hasLibData = inLibAttr !== null;
     const isInLib = inLibAttr === "true";
+    const hasOwned = el.getAttribute("data-series-has-owned") === "true";
+    const neededCount = parseInt(el.getAttribute("data-series-needed-count") || "0", 10);
+    const isMissing12 = hasOwned && neededCount >= 1 && neededCount <= effectiveMaxMissing;
+    const isMissingFirst = el.getAttribute("data-series-missing-first") === "true";
+    const isMissingOnlyFirst = el.getAttribute("data-series-missing-only-first") === "true";
+    let seriesToggleOk = true;
+    if (watchlistMissingFirst && watchlistMissing12) {
+      seriesToggleOk = isMissingFirst && isMissing12;
+    } else if (watchlistMissingFirst) {
+      seriesToggleOk = isMissingOnlyFirst;
+    } else if (watchlistMissing12) {
+      seriesToggleOk = isMissing12;
+    }
 
-    if (isWatchlist && hasLibData && searchOk) {
+    if (isWatchlist && hasLibData && searchOk && seriesToggleOk) {
       if (rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, "all")) countAll++;
       if (rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, "in_library")) countInLib++;
       if (rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, "not_in_library")) countNotInLib++;
@@ -184,9 +249,16 @@ function applyCombinedVisibility() {
       if (rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, "not_in_library_acknowledged")) countMissingAck++;
     }
 
-    const rowVisible = searchOk && (hasLibData
+    const baseVisible = searchOk && (hasLibData
       ? rowMatchesWatchlistFilter(isInLib, isAck, hideAcknowledged, watchlistLibraryFilter)
       : !(hideAcknowledged && isAck));
+
+    if (isWatchlist && baseVisible) {
+      if (watchlistMissingFirst ? (isMissingFirst && isMissing12) : isMissing12) countMissing12++;
+      if (watchlistMissing12 ? (isMissingFirst && isMissing12) : isMissingOnlyFirst) countMissingFirst++;
+    }
+
+    const rowVisible = baseVisible && seriesToggleOk;
     el.style.display = rowVisible ? "" : "none";
 
     // Track unacknowledged books that match the active filter and search query for Acknowledge All
@@ -203,11 +275,15 @@ function applyCombinedVisibility() {
   const elCountNotInLib = document.getElementById("chip-count-not-in-library");
   const elCountInLibUnack = document.getElementById("chip-count-in-lib-unack");
   const elCountMissingAck = document.getElementById("chip-count-missing-ack");
+  const elCountMissing12 = document.getElementById("chip-count-missing-1-2");
+  const elCountMissingFirst = document.getElementById("chip-count-missing-first");
   if (elCountAll) elCountAll.textContent = countAll;
   if (elCountInLib) elCountInLib.textContent = countInLib;
   if (elCountNotInLib) elCountNotInLib.textContent = countNotInLib;
   if (elCountInLibUnack) elCountInLibUnack.textContent = countInLibUnack;
   if (elCountMissingAck) elCountMissingAck.textContent = countMissingAck;
+  if (elCountMissing12) elCountMissing12.textContent = countMissing12;
+  if (elCountMissingFirst) elCountMissingFirst.textContent = countMissingFirst;
 
   const isActionFilter = isWatchlistActionFilter(watchlistLibraryFilter);
   const filterControls = document.getElementById("watchlist-filter-controls");
@@ -279,6 +355,8 @@ function applyCombinedVisibility() {
         watchlistHint.textContent = "You're all caught up! No unacknowledged books are in your library.";
       } else if (normalizeWatchlistFilter(watchlistLibraryFilter) === "not_in_library_acknowledged") {
         watchlistHint.textContent = "Great news! No acknowledged books are missing from your library.";
+      } else if (watchlistMissing12 || watchlistMissingFirst) {
+        watchlistHint.textContent = "No books match the active series filters.";
       } else {
         watchlistHint.textContent = hideAcknowledged
           ? "All caught up — every book in this view is acknowledged. Toggle “Hide acknowledged” off to see all books."
@@ -427,7 +505,9 @@ function setupWatchlistRowActions() {
             submitBtn.textContent = "Watch";
             submitBtn.disabled = false;
           }
-        } else {
+        } else if (watchlistMissing12 || watchlistMissingFirst) {
+        watchlistHint.textContent = "No books match the active series filters.";
+      } else {
           row.setAttribute("data-acknowledged", "false");
           row.dataset.acknowledged = "false";
           row.classList.remove("row-acknowledged");
@@ -533,7 +613,13 @@ function safeSetStorage(key, value) {
 function setupWatchlistFilterChips() {
   const stateIsland = document.getElementById("state-chip-island");
   const actionIsland = document.getElementById("action-chip-island");
-  if (!stateIsland && !actionIsland) return;
+  const seriesIsland = document.getElementById("series-chip-island");
+  if (!stateIsland && !actionIsland && !seriesIsland) return;
+
+  watchlistMissing12 = safeGetStorage(WATCHLIST_MISSING_1_2_KEY) === "true";
+  watchlistMissingFirst = safeGetStorage(WATCHLIST_MISSING_FIRST_KEY) === "true";
+  const storedMax = parseInt(safeGetStorage(WATCHLIST_MAX_MISSING_KEY) || "2", 10);
+  watchlistMaxMissing = Number.isFinite(storedMax) && storedMax >= 1 ? storedMax : 2;
 
   const validState = ["all", "in_library", "not_in_library"];
 
@@ -575,6 +661,15 @@ function setupWatchlistFilterChips() {
         btn.classList.toggle("active", match);
       });
     }
+
+    if (seriesIsland) {
+      seriesIsland.querySelectorAll(".filter-chip").forEach((btn) => {
+        const f = btn.getAttribute("data-series-filter");
+        const isActive = (f === "missing_1_2" && watchlistMissing12) || (f === "missing_first" && watchlistMissingFirst);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      });
+    }
   }
 
   updateActiveChip();
@@ -587,6 +682,8 @@ function setupWatchlistFilterChips() {
       if (isAlreadyActive) {
         // Toggle off back to last state filter
         watchlistLibraryFilter = watchlistLastStateFilter;
+      } else if (watchlistMissing12 || watchlistMissingFirst) {
+        watchlistHint.textContent = "No books match the active series filters.";
       } else {
         watchlistLibraryFilter = normalizeWatchlistFilter(filter);
       }
@@ -617,6 +714,41 @@ function setupWatchlistFilterChips() {
       if (!btn) return;
       const filter = btn.getAttribute("data-filter");
       if (filter) handleFilterClick(filter);
+    });
+  }
+
+  if (seriesIsland) {
+    const maxSelect = document.getElementById("series-max-missing-select");
+    if (maxSelect) {
+      maxSelect.addEventListener("mousedown", (event) => event.stopPropagation());
+      maxSelect.addEventListener("click", (event) => event.stopPropagation());
+      maxSelect.addEventListener("change", (event) => {
+        event.stopPropagation();
+        const val = parseInt(maxSelect.value, 10);
+        if (Number.isFinite(val) && val >= 1) {
+          watchlistMaxMissing = val;
+          safeSetStorage(WATCHLIST_MAX_MISSING_KEY, String(watchlistMaxMissing));
+          applyCombinedVisibility();
+        }
+      });
+    }
+
+    seriesIsland.addEventListener("click", (event) => {
+      if (event.target.closest("#series-max-missing-select")) return;
+      const btn = event.target.closest(".filter-chip");
+      if (!btn) return;
+      const filter = btn.getAttribute("data-series-filter");
+      if (filter === "missing_1_2") {
+        watchlistMissing12 = !watchlistMissing12;
+        safeSetStorage(WATCHLIST_MISSING_1_2_KEY, watchlistMissing12 ? "true" : "false");
+      } else if (filter === "missing_first") {
+        watchlistMissingFirst = !watchlistMissingFirst;
+        safeSetStorage(WATCHLIST_MISSING_FIRST_KEY, watchlistMissingFirst ? "true" : "false");
+      } else {
+        return;
+      }
+      updateActiveChip();
+      applyCombinedVisibility();
     });
   }
 }
@@ -805,6 +937,8 @@ function setupSeriesAbsWatcher() {
         if (!pollTimer) {
           pollTimer = setInterval(checkStatus, 3000);
         }
+      } else if (watchlistMissing12 || watchlistMissingFirst) {
+        watchlistHint.textContent = "No books match the active series filters.";
       } else {
         if (pollTimer) {
           clearInterval(pollTimer);
