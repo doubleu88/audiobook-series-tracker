@@ -1,0 +1,385 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="block" style="margin-top: 1.5rem;">
+  <p><a href="/search">&larr; Back to search</a> &middot; <a href="/import">Bulk text import</a></p>
+  <div class="section-head">
+    <h2>
+      📚 Import from Audiobookshelf
+      {% if has_cache %}
+        <span class="meta-muted">({{ unsubscribed_count }} unsubscribed / {{ rows|length }} total)</span>
+      {% endif %}
+    </h2>
+    {% if has_cache and rows %}
+    <div style="display:flex; align-items:center; gap:0.85rem; flex-wrap:wrap;">
+      <label class="meta-muted" style="display:flex; align-items:center; gap:0.35rem; font-size:0.85rem; cursor:pointer;">
+        <input type="checkbox" id="abs-import-hide-subscribed" checked>
+        Hide already subscribed
+      </label>
+      <a class="btn btn-secondary" href="/import/abs?refresh=1">Refresh Audible matches</a>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if not abs_connected %}
+    <p class="empty-hint">Audiobookshelf isn't connected yet. Configure it on the <a href="/integrations">Integrations</a> page first.</p>
+  {% elif not has_cache %}
+    <p class="empty-hint">No Audiobookshelf series cache yet. Run <strong>Scan library</strong> on the <a href="/integrations">Integrations</a> page first, then come back here.</p>
+  {% elif not rows %}
+    <p class="empty-hint">No series were found in your Audiobookshelf library.</p>
+  {% else %}
+    <p class="meta-muted">
+      Series cached from your last Audiobookshelf library scan, matched directly by book ASIN against Audible's catalog.
+      Select any unsubscribed series and click <strong>Subscribe selected</strong>, or subscribe individually.
+    </p>
+
+    <style>
+      .abs-merge-dimmed { opacity: 0.25; pointer-events: none; transition: opacity 0.15s ease; }
+      tr.abs-merge-active { background: var(--surface); box-shadow: inset 0 0 0 2px var(--accent); }
+      tr.abs-merge-active .abs-series-checkbox { outline: 2px solid var(--accent); outline-offset: 2px; transform: scale(1.15); }
+    </style>
+
+    <form method="post" action="/import/confirm" id="abs-import-form">
+      <div id="abs-import-controls" style="margin-bottom: 0.75rem; display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+        <button class="btn" type="submit">Subscribe selected</button>
+      </div>
+
+      <div class="series-table-wrap">
+        <table class="sortable" id="abs-import-table">
+          <thead>
+            <tr>
+              <th style="width: 48px;"></th>
+              <th data-sort-index="1">ABS Series</th>
+              <th data-sort-index="2" class="cell-nowrap">In ABS</th>
+              <th data-sort-index="3">Audible Series</th>
+              <th class="cell-nowrap">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in rows %}
+            <tr data-series-name="{{ row.abs_name|lower }}"
+                data-search-text="{{ row.abs_name|lower }} {% for m in row.matches %}{{ m.series_title|lower }} {{ m.series_asin|lower }} {% endfor %}"
+                data-subscribed="{{ 'true' if row.already_subscribed else 'false' }}">
+              <td>
+                {% if row.cover %}
+                  <img class="cover-sm" src="{{ row.cover }}" alt="">
+                {% else %}
+                  <div class="cover-sm-placeholder">📖</div>
+                {% endif %}
+              </td>
+              <td class="series-name-cell">{{ row.abs_name }}</td>
+              <td class="meta-muted cell-nowrap">{{ row.total_book_count }} book{{ "s" if row.total_book_count != 1 else "" }}</td>
+              <td class="abs-series-info-cell">
+                {% if row.matches %}
+                  {% for m in row.matches %}
+                    <div class="abs-match-item"
+                         data-url="{{ m.series_url }}"
+                         data-series-id="{{ m.subscribed_series_id or '' }}"
+                         data-series-asin="{{ m.series_asin }}"
+                         data-series-title="{{ m.series_title }}"
+                         data-subscribed="{{ 'true' if m.subscribed else 'false' }}"
+                         data-merged="{{ 'true' if m.merged_into_series_id else 'false' }}"
+                         {% if not loop.last %}style="margin-bottom:0.25rem;"{% endif %}>
+                      {% if not m.subscribed and not m.merged_into_series_id %}
+                        <input type="checkbox" name="urls" value="{{ m.series_url }}" class="abs-series-checkbox" title="Select {{ m.series_title }}" style="margin-right:0.35rem; vertical-align:middle;">
+                      {% endif %}
+                      <a href="{{ m.series_url }}" target="_blank" rel="noopener">{{ m.series_title }}</a>
+                      <span class="meta-muted" style="font-size:0.8rem;">({{ m.series_asin }})</span>
+                      {% if m.book_count %}
+                        <span class="meta-muted" style="font-size:0.8rem;">
+                          &middot; {{ m.book_count }} on Audible{% if m.overlap_count is not none %}, {{ m.overlap_count }} matched{% endif %}
+                        </span>
+                      {% endif %}
+                    </div>
+                  {% endfor %}
+                {% elif row.asin_count == 0 %}
+                  <span class="badge badge-unknown">No book ASINs in ABS</span>
+                {% else %}
+                  <span class="badge badge-unknown">No Audible series</span>
+                {% endif %}
+                <div class="abs-merge-controls" style="display:none; margin-top:0.45rem; padding:0.4rem 0.55rem; background:var(--bg); border:1px solid var(--accent); border-radius:var(--radius-sm); font-size:0.82rem; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                  <span class="abs-merge-prompt"></span>
+                  <select class="abs-merge-target-select" style="display:none; font-size:0.8rem; padding:0.15rem 0.3rem;"></select>
+                  <button class="btn btn-sm abs-merge-confirm-btn" type="button">Confirm Merge</button>
+                  <button class="link abs-merge-cancel-btn" type="button">Cancel</button>
+                </div>
+                <div class="abs-row-error meta-muted" style="display:none; color:#c0392b; font-size:0.82rem; margin-top:0.25rem;"></div>
+              </td>
+              <td class="cell-nowrap abs-action-cell">
+                {% if row.matches %}
+                  {% for m in row.matches %}
+                    <div class="abs-action-item" data-url="{{ m.series_url }}"{% if not loop.last %} style="margin-bottom:0.25rem;"{% endif %}>
+                      {% if m.subscribed %}
+                        {% if m.subscribed_series_id %}
+                          <a class="badge badge-library" href="/series/{{ m.subscribed_series_id }}" style="text-decoration:none;">✅ Subscribed</a>
+                        {% else %}
+                          <span class="badge badge-library">✅ Subscribed</span>
+                        {% endif %}
+                      {% elif m.merged_into_series_id %}
+                        <a class="badge badge-library" href="/series/{{ m.merged_into_series_id }}" style="text-decoration:none;" title="Merged into {{ m.merged_into_asin }}">🔗 Merged ({{ m.merged_into_asin }})</a>
+                      {% else %}
+                        <button class="link abs-subscribe-btn" type="button" data-url="{{ m.series_url }}">Subscribe</button>
+                        {% if row.subscribed_targets %}
+                          <button class="link abs-merge-start-btn" type="button" data-url="{{ m.series_url }}" style="margin-left:0.4rem;">Merge</button>
+                        {% endif %}
+                      {% endif %}
+                    </div>
+                  {% endfor %}
+                {% elif row.already_subscribed %}
+                  {% if row.subscribed_series_id %}
+                    <a class="badge badge-library" href="/series/{{ row.subscribed_series_id }}" style="text-decoration:none;">✅ Subscribed</a>
+                  {% else %}
+                    <span class="badge badge-library">✅ Subscribed</span>
+                  {% endif %}
+                {% else %}
+                  <a class="link" href="/search?q={{ row.abs_name|urlencode }}">Search</a>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </form>
+
+    <script>
+      (function () {
+        const toggle = document.getElementById("abs-import-hide-subscribed");
+        const topbarInput = document.getElementById("topbar-search-input");
+        const table = document.getElementById("abs-import-table");
+        const controls = document.getElementById("abs-import-controls");
+        if (!toggle || !table) return;
+        function apply() {
+          const hide = toggle.checked;
+          const q = topbarInput ? topbarInput.value.trim().toLowerCase() : "";
+          table.querySelectorAll("tbody tr").forEach((tr) => {
+            const sub = tr.getAttribute("data-subscribed") === "true";
+            const text = tr.getAttribute("data-search-text") || tr.getAttribute("data-series-name") || "";
+            const matchesText = !q || text.includes(q);
+            tr.style.display = ((hide && sub) || !matchesText) ? "none" : "";
+          });
+        }
+        toggle.addEventListener("change", apply);
+        if (topbarInput) topbarInput.addEventListener("input", apply);
+        apply();
+
+        let activeMergeRow = null;
+        let savedChecks = [];
+
+        function getSubscribedTargets(tr) {
+          const targets = [];
+          tr.querySelectorAll('.abs-match-item[data-subscribed="true"]').forEach((el) => {
+            const sid = el.getAttribute("data-series-id");
+            const asin = el.getAttribute("data-series-asin");
+            const title = el.getAttribute("data-series-title") || asin;
+            if (sid) targets.push({ id: Number(sid), asin, title });
+          });
+          return targets;
+        }
+
+        function exitMergeMode(restoreChecks) {
+          if (!activeMergeRow) return;
+          const tr = activeMergeRow;
+          tr.classList.remove("abs-merge-active");
+          const mc = tr.querySelector(".abs-merge-controls");
+          if (mc) mc.style.display = "none";
+          if (restoreChecks) {
+            savedChecks.forEach(({ cb, checked }) => {
+              if (cb && cb.isConnected) cb.checked = checked;
+            });
+          }
+          table.querySelectorAll("tbody tr, thead").forEach((el) => el.classList.remove("abs-merge-dimmed"));
+          if (controls) controls.classList.remove("abs-merge-dimmed");
+          activeMergeRow = null;
+          savedChecks = [];
+        }
+
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && activeMergeRow) exitMergeMode(true);
+        });
+
+        function enterMergeMode(tr, clickedUrl) {
+          if (activeMergeRow) exitMergeMode(true);
+          const targets = getSubscribedTargets(tr);
+          if (!targets.length) return;
+
+          activeMergeRow = tr;
+          savedChecks = [];
+          tr.querySelectorAll(".abs-series-checkbox").forEach((cb) => {
+            savedChecks.push({ cb, checked: cb.checked });
+            if (clickedUrl && cb.value === clickedUrl) {
+              cb.checked = true;
+            }
+          });
+
+          if (controls) controls.classList.add("abs-merge-dimmed");
+          const thead = table.querySelector("thead");
+          if (thead) thead.classList.add("abs-merge-dimmed");
+          table.querySelectorAll("tbody tr").forEach((other) => {
+            if (other !== tr) other.classList.add("abs-merge-dimmed");
+          });
+          tr.classList.add("abs-merge-active");
+
+          const mc = tr.querySelector(".abs-merge-controls");
+          const prompt = mc.querySelector(".abs-merge-prompt");
+          const sel = mc.querySelector(".abs-merge-target-select");
+          if (targets.length === 1) {
+            sel.style.display = "none";
+            sel.innerHTML = `<option value="${targets[0].id}" data-asin="${targets[0].asin}">${targets[0].asin}</option>`;
+            prompt.textContent = `Check series to merge into ${targets[0].title} (${targets[0].asin}):`;
+          } else {
+            sel.innerHTML = targets.map((t) => `<option value="${t.id}" data-asin="${t.asin}">${t.title} (${t.asin})</option>`).join("");
+            sel.style.display = "inline-block";
+            prompt.textContent = "Check series to merge into:";
+          }
+          mc.style.display = "flex";
+        }
+
+        function bindMergeStart(btn) {
+          btn.addEventListener("click", () => {
+            const tr = btn.closest("tr");
+            if (tr) enterMergeMode(tr, btn.getAttribute("data-url"));
+          });
+        }
+
+        table.querySelectorAll(".abs-merge-start-btn").forEach(bindMergeStart);
+
+        table.querySelectorAll(".abs-merge-cancel-btn").forEach((btn) => {
+          btn.addEventListener("click", () => exitMergeMode(true));
+        });
+
+        table.querySelectorAll(".abs-merge-confirm-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tr = btn.closest("tr");
+            if (!tr) return;
+            const errEl = tr.querySelector(".abs-row-error");
+            const sel = tr.querySelector(".abs-merge-target-select");
+            const targetId = Number(sel && sel.value);
+            const checkedBoxes = Array.from(tr.querySelectorAll(".abs-series-checkbox:checked"));
+            if (!targetId || !checkedBoxes.length) {
+              if (errEl) {
+                errEl.textContent = "Check at least one Audible series to merge.";
+                errEl.style.display = "block";
+              }
+              return;
+            }
+            if (errEl) {
+              errEl.style.display = "none";
+              errEl.textContent = "";
+            }
+            btn.disabled = true;
+            const origText = btn.textContent;
+            btn.textContent = "Merging...";
+            try {
+              for (const cb of checkedBoxes) {
+                const url = cb.value;
+                const resp = await fetch("/import/abs/merge", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ target_series_id: targetId, source_url: url }),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok || !data.ok) {
+                  throw new Error(data.error || ("HTTP " + resp.status));
+                }
+                const actionItem = tr.querySelector(`.abs-action-item[data-url="${CSS.escape(url)}"]`);
+                if (actionItem) {
+                  actionItem.innerHTML = `<a class="badge badge-library" href="/series/${data.series_id}" style="text-decoration:none;">🔗 Merged (${data.target_asin || ""})</a>`;
+                }
+                const matchItem = tr.querySelector(`.abs-match-item[data-url="${CSS.escape(url)}"]`);
+                if (matchItem) matchItem.setAttribute("data-merged", "true");
+                cb.remove();
+              }
+              if (!tr.querySelector(".abs-subscribe-btn")) {
+                tr.setAttribute("data-subscribed", "true");
+              }
+              exitMergeMode(false);
+            } catch (err) {
+              if (errEl) {
+                errEl.textContent = "Failed: " + (err && err.message ? err.message : String(err));
+                errEl.style.display = "block";
+              }
+            } finally {
+              btn.disabled = false;
+              btn.textContent = origText;
+            }
+          });
+        });
+
+        table.querySelectorAll(".abs-subscribe-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tr = btn.closest("tr");
+            const errEl = tr ? tr.querySelector(".abs-row-error") : null;
+            const actionCell = tr ? tr.querySelector(".abs-action-cell") : null;
+            const url = btn.getAttribute("data-url");
+            if (!url) return;
+            if (errEl) {
+              errEl.style.display = "none";
+              errEl.textContent = "";
+            }
+            btn.disabled = true;
+            const origText = btn.textContent;
+            btn.textContent = "Subscribing...";
+            try {
+              const resp = await fetch("/import/abs/subscribe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url }),
+              });
+              const data = await resp.json().catch(() => ({}));
+              if (!resp.ok || !data.ok) {
+                throw new Error(data.error || ("HTTP " + resp.status));
+              }
+              const actionItem = btn.closest(".abs-action-item") || actionCell;
+              if (actionItem) {
+                if (data.series_id) {
+                  actionItem.innerHTML = `<a class="badge badge-library" href="/series/${data.series_id}" style="text-decoration:none;">✅ Subscribed</a>`;
+                } else {
+                  actionItem.innerHTML = '<span class="badge badge-library">✅ Subscribed</span>';
+                }
+              }
+              if (tr) {
+                const matchItem = tr.querySelector(`.abs-match-item[data-url="${CSS.escape(url)}"]`);
+                if (matchItem) {
+                  matchItem.setAttribute("data-subscribed", "true");
+                  if (data.series_id) matchItem.setAttribute("data-series-id", String(data.series_id));
+                  if (data.series_asin) matchItem.setAttribute("data-series-asin", data.series_asin);
+                  if (data.series_name) matchItem.setAttribute("data-series-title", data.series_name);
+                  const cb = matchItem.querySelector(".abs-series-checkbox");
+                  if (cb) cb.remove();
+                }
+                if (data.series_id && data.series_asin) {
+                  tr.querySelectorAll(".abs-action-item").forEach((item) => {
+                    const subBtn = item.querySelector(".abs-subscribe-btn");
+                    if (!subBtn) return;
+                    const itemUrl = item.getAttribute("data-url");
+                    if (itemUrl && !item.querySelector(".abs-merge-start-btn")) {
+                      const mBtn = document.createElement("button");
+                      mBtn.className = "link abs-merge-start-btn";
+                      mBtn.type = "button";
+                      mBtn.setAttribute("data-url", itemUrl);
+                      mBtn.style.marginLeft = "0.4rem";
+                      mBtn.textContent = "Merge";
+                      item.appendChild(mBtn);
+                      bindMergeStart(mBtn);
+                    }
+                  });
+                }
+                if (!tr.querySelector(".abs-subscribe-btn")) {
+                  tr.setAttribute("data-subscribed", "true");
+                }
+              }
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = origText;
+              if (errEl) {
+                errEl.textContent = "Failed: " + (err && err.message ? err.message : String(err));
+                errEl.style.display = "block";
+              }
+            }
+          });
+        });
+      })();
+    </script>
+  {% endif %}
+</section>
+{% endblock %}

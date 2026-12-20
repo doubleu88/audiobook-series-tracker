@@ -13,11 +13,75 @@
     <a href="/add">Prefer to paste a series URL directly?</a>
     &middot;
     <a href="/import">Importing a list of series?</a>
+    &middot;
+    <a href="/import/abs">Import from Audiobookshelf</a>
   </p>
 
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
 
-  {% if q and not results and not error %}
+  {% if abs_matches %}
+  <div style="margin-top: 1rem; padding: 0.85rem 1rem; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; flex-wrap:wrap; margin-bottom:0.6rem;">
+      <h3 style="margin:0; font-size:1rem;">📚 In your Audiobookshelf library ({{ abs_matches|length }})</h3>
+      <a class="btn btn-sm btn-secondary" href="/import/abs?q={{ q|urlencode }}">Show only ABS matches &rarr;</a>
+    </div>
+    <div class="series-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ABS Series</th>
+            <th>Audible Series</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in abs_matches[:10] %}
+          <tr>
+            <td class="series-name-cell">{{ row.abs_name }} <span class="meta-muted" style="font-size:0.8em;">({{ row.total_book_count }} in ABS)</span></td>
+            <td>
+              {% if row.matches %}
+                {% for m in row.matches %}
+                  <div{% if not loop.last %} style="margin-bottom:0.2rem;"{% endif %}>
+                    <a href="{{ m.series_url }}" target="_blank" rel="noopener">{{ m.series_title }}</a>
+                    <span class="meta-muted" style="font-size:0.8rem;">({{ m.series_asin }})</span>
+                  </div>
+                {% endfor %}
+              {% else %}
+                <span class="badge badge-unknown">No Audible series</span>
+              {% endif %}
+            </td>
+            <td class="cell-nowrap">
+              {% if row.matches %}
+                {% for m in row.matches %}
+                  <div{% if not loop.last %} style="margin-bottom:0.2rem;"{% endif %}>
+                    {% if m.subscribed and m.subscribed_series_id %}
+                      <a class="badge badge-library" href="/series/{{ m.subscribed_series_id }}" style="text-decoration:none;">✅ Subscribed</a>
+                    {% elif m.merged_into_series_id %}
+                      <a class="badge badge-library" href="/series/{{ m.merged_into_series_id }}" style="text-decoration:none;">🔗 Merged</a>
+                    {% else %}
+                      <form class="inline" method="post" action="/add">
+                        <input type="hidden" name="url" value="{{ m.series_url }}">
+                        <button class="btn btn-sm" type="submit">Subscribe</button>
+                      </form>
+                    {% endif %}
+                  </div>
+                {% endfor %}
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if abs_matches|length > 10 %}
+      <p class="meta-muted" style="margin:0.5rem 0 0; font-size:0.82rem;">
+        Showing first 10 of {{ abs_matches|length }} matches &middot; <a href="/import/abs?q={{ q|urlencode }}">View all {{ abs_matches|length }} in ABS &rarr;</a>
+      </p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if q and not results and not abs_matches and not error %}
   <p class="empty-hint">No series found for &ldquo;{{ q }}&rdquo;. Try a different spelling, or <a href="/add">paste the series URL</a> directly.</p>
   {% endif %}
 
@@ -48,7 +112,7 @@
         <td>{{ result.author or "—" }}</td>
         <td>
           {% if result.asin in subscribed_asins %}
-            <span class="badge badge-ended">Already subscribed</span>
+            <a class="badge badge-library" href="/series/{{ subscribed_asins[result.asin] }}" style="text-decoration:none;">✅ Subscribed</a>
           {% else %}
             <form method="post" action="/add">
               <input type="hidden" name="url" value="{{ result.url }}">

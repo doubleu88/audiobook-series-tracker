@@ -107,7 +107,7 @@ def extract_series_asin(url_or_asin: str) -> str:
     candidate = url_or_asin.strip()
     if re.fullmatch(r"[A-Z0-9]{10}", candidate):
         return candidate
-    match = re.search(r"/series/[^/]+/([A-Z0-9]{10})", candidate)
+    match = re.search(r"/series/(?:[^/]+/)?([A-Z0-9]{10})", candidate)
     if match:
         return match.group(1)
     raise SeriesPageError(f"Could not find a series ASIN in: {url_or_asin!r}")
@@ -429,6 +429,86 @@ def fetch_series(url_or_asin: str) -> ScrapedSeries:
     return fetch_series_via_api(asin, fallback_url=url)
 
 
+def _is_real_release_date(release_date: datetime.date | None) -> bool:
+    return release_date is not None and release_date.year < 2100
+
+
+def merge_scraped_series(primary: ScrapedSeries, extras: list[ScrapedSeries]) -> ScrapedSeries:
+    """Merge books from secondary Audible series into primary, deduplicating by
+    ASIN/edition ASIN or matching (position, normalized title) and preferring
+    real release dates over 2200-01-01 placeholders."""
+    if not extras:
+        return primary
+
+    merged: list[ScrapedBook] = []
+    by_asin: dict[str, int] = {}
+    by_slot: dict[tuple[float, str], int] = {}
+
+    def _register(idx: int, book: ScrapedBook) -> None:
+        by_asin[book.asin.upper()] = idx
+        for ed in book.editions:
+            if ed.asin:
+                by_asin[ed.asin.upper()] = idx
+        if book.position is not None:
+            norm = _norm_title_for_group(book.title)
+            if norm:
+                by_slot[(book.position, norm)] = idx
+
+    for source in (primary, *extras):
+        for b in source.books:
+            cand_asins = {b.asin.upper()} | {ed.asin.upper() for ed in b.editions if ed.asin}
+            match_idx = next((by_asin[a] for a in cand_asins if a in by_asin), None)
+            if match_idx is None and b.position is not None:
+                norm = _norm_title_for_group(b.title)
+                if norm:
+                    match_idx = by_slot.get((b.position, norm))
+
+            if match_idx is None:
+                idx = len(merged)
+                merged.append(
+                    ScrapedBook(
+                        asin=b.asin,
+                        title=b.title,
+                        position=b.position,
+                        release_date=b.release_date,
+                        url=b.url,
+                        image_url=b.image_url,
+                        editions=list(b.editions),
+                    )
+                )
+                _register(idx, merged[idx])
+            else:
+                existing = merged[match_idx]
+                seen_ed = {ed.asin.upper() for ed in existing.editions if ed.asin}
+                for ed in b.editions:
+                    if ed.asin and ed.asin.upper() not in seen_ed:
+                        existing.editions.append(ed)
+                        seen_ed.add(ed.asin.upper())
+                if not _is_real_release_date(existing.release_date) and _is_real_release_date(b.release_date):
+                    existing.asin = b.asin
+                    existing.title = b.title
+                    existing.release_date = b.release_date
+                    existing.url = b.url
+                    existing.image_url = b.image_url or existing.image_url
+                _register(match_idx, existing)
+
+    merged.sort(key=lambda b: (b.position is None, b.position if b.position is not None else 0.0, b.title.lower()))
+    return ScrapedSeries(asin=primary.asin, name=primary.name, url=primary.url, books=merged)
+
+
+def fetch_merged_series(primary_url_or_asin: str, extra_asins: list[str] | None = None) -> ScrapedSeries:
+    primary = fetch_series(primary_url_or_asin)
+    extras: list[ScrapedSeries] = []
+    seen = {primary.asin.upper()}
+    for extra in extra_asins or []:
+        e_asin = extract_series_asin(extra)
+        if e_asin in seen:
+            continue
+        seen.add(e_asin)
+        extras.append(fetch_series(_series_url(e_asin)))
+    return merge_scraped_series(primary, extras)
+
+
 def _name_from_slug(slug: str) -> str:
     words = slug.split("-")
     if words and words[-1].lower() == "audiobooks":
@@ -547,3 +627,164 @@ def search_series(query: str) -> list[SeriesSearchResult]:
             )
 
     return list(results.values())
+
+
+def lookup_series_for_asins(asins: list[str]) -> dict[str, list[dict]]:
+    """Batch-resolve book ASINs to Audible series metadata via /1.0/catalog/products."""
+    unique_asins = list(dict.fromkeys(a.strip().upper() for a in asins if a and a.strip()))
+    if not unique_asins:
+        return {}
+
+    resolved: dict[str, list[dict]] = {}
+    headers = {"User-Agent": USER_AGENT}
+    with httpx.Client(timeout=20.0) as client:
+        for i in range(0, len(unique_asins), 50):
+            chunk = unique_asins[i : i + 50]
+            try:
+                resp = client.get(
+                    "https://api.audible.com/1.0/catalog/products",
+                    params={
+                        "asins": ",".join(chunk),
+                        "response_groups": "series,media,product_attrs",
+                    },
+                    headers=headers,
+                )
+                if resp.status_code != 200:
+                    logger.warning("Audible catalog lookup returned HTTP %s", resp.status_code)
+                    continue
+                for p in resp.json().get("products", []):
+                    p_asin = (p.get("asin") or "").strip().upper()
+                    if not p_asin:
+                        continue
+                    images = p.get("product_images") or {}
+                    cover = images.get("500") or images.get("1000") or next(iter(images.values()), None)
+                    entries = []
+                    for s in p.get("series") or []:
+                        s_asin = (s.get("asin") or "").strip().upper()
+                        if not s_asin:
+                            continue
+                        entries.append(
+                            {
+                                "series_asin": s_asin,
+                                "series_title": s.get("title") or s_asin,
+                                "series_url": _series_url(s_asin),
+                                "cover_image": cover,
+                            }
+                        )
+                    if entries:
+                        resolved[p_asin] = entries
+            except Exception as exc:
+                logger.warning("Failed batch Audible series lookup for chunk: %s", exc)
+
+    return resolved
+
+
+def lookup_series_details(series_asins: list[str]) -> dict[str, dict]:
+    """Batch-lookup Audible series relationships (child book ASINs and counts)
+    for up to 50 series ASINs per request."""
+    unique_asins = list(dict.fromkeys(a.strip().upper() for a in series_asins if a and a.strip()))
+    if not unique_asins:
+        return {}
+
+    details: dict[str, dict] = {}
+    headers = {"User-Agent": USER_AGENT}
+    with httpx.Client(timeout=20.0) as client:
+        for i in range(0, len(unique_asins), 50):
+            chunk = unique_asins[i : i + 50]
+            try:
+                resp = client.get(
+                    "https://api.audible.com/1.0/catalog/products",
+                    params={
+                        "asins": ",".join(chunk),
+                        "response_groups": "relationships",
+                    },
+                    headers=headers,
+                )
+                if resp.status_code != 200:
+                    logger.warning("Audible series relationships lookup returned HTTP %s", resp.status_code)
+                    continue
+                for p in resp.json().get("products", []):
+                    s_asin = (p.get("asin") or "").strip().upper()
+                    if not s_asin:
+                        continue
+                    rels = [
+                        x
+                        for x in (p.get("relationships") or [])
+                        if x.get("relationship_type") == "series"
+                        and x.get("relationship_to_product") == "child"
+                    ]
+                    child_asins = sorted({x["asin"].strip().upper() for x in rels if x.get("asin")})
+                    distinct_seqs = {x.get("sequence") for x in rels if x.get("sequence")}
+                    details[s_asin] = {
+                        "title": p.get("title") or s_asin,
+                        "child_asins": child_asins,
+                        "child_count": len(rels),
+                        "sequence_count": len(distinct_seqs) or len(rels),
+                    }
+            except Exception as exc:
+                logger.warning("Failed batch Audible series details lookup for chunk: %s", exc)
+
+    return details
+
+
+def resolve_abs_series_batch(
+    abs_series_list: list[dict],
+    resolved_map: dict[str, list[dict]] | None = None,
+    series_details: dict[str, dict] | None = None,
+    max_passes: int = 4,
+) -> tuple[dict[str, list[dict]], dict[str, dict]]:
+    """Iteratively resolves ABS series book ASINs to Audible series and their
+    child ASINs. On each pass, picks one uncovered book ASIN per ABS series,
+    queries Audible for its series, then fetches series relationships so
+    books belonging to the same Audible series are marked covered."""
+    resolved = dict(resolved_map or {})
+    details = dict(series_details or {})
+    queried_asins: set[str] = {k.upper() for k in resolved.keys()}
+
+    # Backfill details for any series already in resolved_map but missing from details
+    existing_series_asins = [
+        entry["series_asin"].upper()
+        for lst in resolved.values()
+        for entry in (lst or [])
+        if entry.get("series_asin") and entry["series_asin"].upper() not in details
+    ]
+    if existing_series_asins:
+        details.update(lookup_series_details(existing_series_asins))
+
+    for _ in range(max_passes):
+        to_query_books: list[str] = []
+        for entry in abs_series_list:
+            book_asins = [b["asin"].strip().upper() for b in (entry.get("books") or []) if b.get("asin")]
+            if not book_asins:
+                continue
+
+            covered: set[str] = set(queried_asins)
+            for a in book_asins:
+                for m in resolved.get(a) or []:
+                    sa = (m.get("series_asin") or "").upper()
+                    sd = details.get(sa)
+                    if sd:
+                        covered.update(sd.get("child_asins") or [])
+
+            for a in book_asins:
+                if a not in covered:
+                    to_query_books.append(a)
+                    break
+
+        if not to_query_books:
+            break
+
+        queried_asins.update(to_query_books)
+        new_resolved = lookup_series_for_asins(to_query_books)
+        resolved.update(new_resolved)
+
+        new_series_asins = [
+            entry["series_asin"].upper()
+            for lst in new_resolved.values()
+            for entry in (lst or [])
+            if entry.get("series_asin") and entry["series_asin"].upper() not in details
+        ]
+        if new_series_asins:
+            details.update(lookup_series_details(new_series_asins))
+
+    return resolved, details

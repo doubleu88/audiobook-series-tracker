@@ -1,6 +1,7 @@
 import csv
 import datetime
 import io
+import json
 import logging
 import secrets
 import time
@@ -25,9 +26,9 @@ from app.auth import (
     verify_password,
 )
 from app.calendar_feed import calendar_feed_response
-from app.db import get_session, init_db
+from app.db import DATA_DIR, get_session, init_db
 from app.logging_config import configure_logging, is_debug_enabled, set_debug_logging
-from app.models import Book, PushSubscription, Series, Subscription, User, UserBookStatus
+from app.models import Book, PushSubscription, Series, SeriesSource, Subscription, User, UserBookStatus
 from app.prowlarr import ProwlarrClient, ProwlarrError
 from app.push import get_vapid_public_key_b64
 from app.scheduler import (
@@ -36,11 +37,20 @@ from app.scheduler import (
     mark_user_scanning,
     reconcile_series_with_cached_asins,
     refresh_series,
+    resolve_and_cache_abs_series,
     run_scan_for_user,
     start_scheduler,
     update_series_from_scraped,
 )
-from app.scraper import SeriesPageError, fetch_series, find_best_match, search_series
+from app.scraper import (
+    SeriesPageError,
+    _series_url,
+    extract_series_asin,
+    fetch_merged_series,
+    fetch_series,
+    find_best_match,
+    search_series,
+)
 from app.timeutil import humanize_relative, shift_months
 from app.version import CURRENT_VERSION, get_update_status
 
@@ -634,10 +644,30 @@ def dashboard(
         session.close()
 
 
+def _get_subscribed_asins_map(session, user_id: int) -> dict[str, int]:
+    subscribed = {
+        asin: series_id
+        for asin, series_id in session.query(Series.asin, Series.id)
+        .join(Subscription)
+        .filter(Subscription.user_id == user_id)
+        .all()
+    }
+    for src_asin, sid in (
+        session.query(SeriesSource.asin, Series.id)
+        .join(Series, SeriesSource.series_id == Series.id)
+        .join(Subscription, Subscription.series_id == Series.id)
+        .filter(Subscription.user_id == user_id)
+        .all()
+    ):
+        subscribed.setdefault(src_asin, sid)
+    return subscribed
+
+
 @app.get("/search", response_class=HTMLResponse)
 def search_form(request: Request, q: str | None = None, user: User = Depends(get_current_user)):
     results = []
     error = None
+    abs_matches: list[dict] = []
     session = get_session()
     try:
         if q:
@@ -647,13 +677,17 @@ def search_form(request: Request, q: str | None = None, user: User = Depends(get
                 error = f"Search failed: {exc}"
                 logger.exception("Search failed for query %r", q)
 
-        subscribed_asins = {
-            asin
-            for (asin,) in session.query(Series.asin)
-            .join(Subscription)
-            .filter(Subscription.user_id == user.id)
-            .all()
-        }
+            _, _, all_abs_rows = _get_user_abs_import_rows(session, user, refresh=False, allow_resolve=False)
+            q_lower = q.strip().lower()
+            if q_lower and all_abs_rows:
+                for row in all_abs_rows:
+                    haystack = [row["abs_name"].lower()] + [
+                        (m.get("series_title") or "").lower() for m in (row.get("matches") or [])
+                    ]
+                    if any(q_lower in h for h in haystack):
+                        abs_matches.append(row)
+
+        subscribed_asins = _get_subscribed_asins_map(session, user.id)
     finally:
         session.close()
 
@@ -664,6 +698,7 @@ def search_form(request: Request, q: str | None = None, user: User = Depends(get
             "user": user,
             "q": q or "",
             "results": results,
+            "abs_matches": abs_matches,
             "error": error,
             "subscribed_asins": subscribed_asins,
         },
@@ -686,11 +721,27 @@ def _subscribe_to_url(session, user: User, url: str) -> int:
         session.add(series)
         session.commit()
 
+    if not session.query(SeriesSource).filter_by(series_id=series.id, asin=series.asin.upper()).first():
+        session.add(
+            SeriesSource(
+                series_id=series.id,
+                asin=series.asin.upper(),
+                title=series.name,
+                url=series.url,
+                is_primary=True,
+            )
+        )
+        session.commit()
+
     already_subscribed = session.query(Subscription).filter_by(user_id=user.id, series_id=series.id).first()
     if already_subscribed is None:
         session.add(Subscription(user_id=user.id, series_id=series.id))
         session.commit()
 
+    session.refresh(series, attribute_names=["sources"])
+    extra_asins = [src.asin for src in series.sources if not src.is_primary]
+    if extra_asins:
+        scraped = fetch_merged_series(series.url, extra_asins)
     update_series_from_scraped(session, series, scraped)
     try:
         reconcile_series_with_cached_asins(session, user.id, series)
@@ -743,13 +794,7 @@ def import_preview(request: Request, lines: str = Form(...), user: User = Depend
 
     session = get_session()
     try:
-        subscribed_asins = {
-            asin
-            for (asin,) in session.query(Series.asin)
-            .join(Subscription)
-            .filter(Subscription.user_id == user.id)
-            .all()
-        }
+        subscribed_asins = _get_subscribed_asins_map(session, user.id)
     finally:
         session.close()
 
@@ -804,6 +849,638 @@ def import_confirm(
         session.close()
 
     return RedirectResponse("/", status_code=303)
+
+
+def _read_abs_json(path, expected_type, default):
+    if not path.exists():
+        return default
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, expected_type) else default
+    except Exception:
+        logger.warning("Failed to read ABS cache %s", path)
+        return default
+
+
+def _load_abs_series_cache(user_id: int) -> list[dict] | None:
+    return _read_abs_json(DATA_DIR / f"abs_series_{user_id}.json", list, None)
+
+
+def _load_abs_resolved_cache(user_id: int) -> dict[str, list[dict]]:
+    return _read_abs_json(DATA_DIR / f"abs_series_resolved_{user_id}.json", dict, {})
+
+
+def _load_abs_series_details_cache(user_id: int) -> dict[str, dict]:
+    return _read_abs_json(DATA_DIR / f"abs_series_details_{user_id}.json", dict, {})
+
+
+def _build_abs_import_rows(
+    subscribed_series_asins: set[str] | dict[str, int],
+    subscribed_book_asins: set[str] | dict[str, int],
+    abs_series_cache: list[dict],
+    resolved_map: dict[str, list[dict]],
+    subscribed_series_info: dict[int, dict] | None = None,
+    series_details: dict[str, dict] | None = None,
+    merged_source_map: dict[str, dict] | None = None,
+) -> list[dict]:
+    rows = []
+    details_map = series_details or {}
+    merged_map = merged_source_map or {}
+    for entry in sorted(abs_series_cache, key=lambda e: (e.get("name") or "").lower()):
+        books = entry.get("books") or []
+        book_asins = [b["asin"].upper() for b in books if b.get("asin")]
+        book_asin_set = set(book_asins)
+
+        seen_series: set[str] = set()
+        matches: list[dict] = []
+        cover = None
+        for asin in book_asins:
+            for cand in resolved_map.get(asin) or []:
+                s_asin = (cand.get("series_asin") or "").strip().upper()
+                if not s_asin or s_asin in seen_series:
+                    continue
+                seen_series.add(s_asin)
+                if cover is None and cand.get("cover_image"):
+                    cover = cand.get("cover_image")
+                sub_id = (
+                    subscribed_series_asins.get(s_asin)
+                    if isinstance(subscribed_series_asins, dict)
+                    else None
+                )
+                is_sub = s_asin in subscribed_series_asins
+                merged_info = merged_map.get(s_asin) if not is_sub else None
+                sd = details_map.get(s_asin) or {}
+                child_asins = set(sd.get("child_asins") or [])
+                matches.append(
+                    {
+                        **cand,
+                        "series_asin": s_asin,
+                        "series_url": _series_url(s_asin),
+                        "subscribed": is_sub,
+                        "subscribed_series_id": sub_id,
+                        "merged_into_series_id": merged_info["series_id"] if merged_info else None,
+                        "merged_into_asin": merged_info["asin"] if merged_info else None,
+                        "book_count": sd.get("sequence_count"),
+                        "overlap_count": len(book_asin_set & child_asins) if child_asins else None,
+                    }
+                )
+
+        if not matches and isinstance(subscribed_book_asins, dict):
+            for a in book_asins:
+                if a in subscribed_book_asins:
+                    sub_id = subscribed_book_asins[a]
+                    info = (subscribed_series_info or {}).get(sub_id)
+                    if info:
+                        s_asin = info["series_asin"].upper()
+                        sd = details_map.get(s_asin) or {}
+                        child_asins = set(sd.get("child_asins") or [])
+                        matches.append(
+                            {
+                                **info,
+                                "subscribed": True,
+                                "subscribed_series_id": sub_id,
+                                "merged_into_series_id": None,
+                                "merged_into_asin": None,
+                                "book_count": sd.get("sequence_count"),
+                                "overlap_count": len(book_asin_set & child_asins) if child_asins else None,
+                            }
+                        )
+                    break
+
+        primary_match = matches[0] if matches else None
+        subscribed_series_id = primary_match["subscribed_series_id"] if primary_match else None
+        if subscribed_series_id is None and isinstance(subscribed_book_asins, dict):
+            for a in book_asins:
+                if a in subscribed_book_asins:
+                    subscribed_series_id = subscribed_book_asins[a]
+                    break
+
+        subscribed_targets = [
+            {
+                "series_id": m["subscribed_series_id"],
+                "asin": m["series_asin"],
+                "title": m.get("series_title") or m["series_asin"],
+            }
+            for m in matches
+            if m["subscribed"] and m.get("subscribed_series_id")
+        ]
+
+        if matches:
+            already_subscribed = all(
+                m["subscribed"] or bool(m.get("merged_into_series_id"))
+                for m in matches
+            )
+        else:
+            already_subscribed = any(a in subscribed_book_asins for a in book_asins)
+
+        rows.append(
+            {
+                "abs_series_id": entry.get("abs_series_id") or "",
+                "abs_name": entry.get("name") or "(Unnamed series)",
+                "total_book_count": entry.get("total_book_count", len(books)),
+                "asin_count": len(book_asins),
+                "cover": cover,
+                "match": primary_match,
+                "matches": matches,
+                "subscribed_targets": subscribed_targets,
+                "already_subscribed": already_subscribed,
+                "subscribed_series_id": subscribed_series_id,
+            }
+        )
+    return rows
+
+
+def _get_user_abs_import_rows(
+    session,
+    user: User,
+    refresh: bool = False,
+    allow_resolve: bool = True,
+) -> tuple[bool, bool, list[dict]]:
+    abs_connected = bool(user.abs_base_url and user.abs_library_id)
+    abs_series_cache = _load_abs_series_cache(user.id) if abs_connected else None
+    if not abs_connected or abs_series_cache is None:
+        return abs_connected, False, []
+
+    sub_rows = (
+        session.query(Series.id, Series.asin, Series.name)
+        .join(Subscription)
+        .filter(Subscription.user_id == user.id)
+        .all()
+    )
+    subscribed_series_asins = {asin.upper(): sid for sid, asin, _ in sub_rows if asin}
+    subscribed_series_info = {
+        sid: {
+            "series_asin": asin.upper(),
+            "series_title": name or asin,
+            "series_url": _series_url(asin.upper()),
+        }
+        for sid, asin, name in sub_rows
+        if asin
+    }
+    subscribed_book_asins = {
+        asin.upper(): series_id
+        for asin, series_id in session.query(Book.asin, Series.id)
+        .join(Series)
+        .join(Subscription)
+        .filter(Subscription.user_id == user.id)
+        .all()
+    }
+    merged_source_map = {
+        src_asin.upper(): {"series_id": sid, "asin": primary_asin.upper(), "name": sname}
+        for src_asin, sid, primary_asin, sname in session.query(
+            SeriesSource.asin, Series.id, Series.asin, Series.name
+        )
+        .join(Series, SeriesSource.series_id == Series.id)
+        .join(Subscription, Subscription.series_id == Series.id)
+        .filter(Subscription.user_id == user.id)
+        .all()
+    }
+
+    resolved_file = DATA_DIR / f"abs_series_resolved_{user.id}.json"
+    details_file = DATA_DIR / f"abs_series_details_{user.id}.json"
+    if allow_resolve and (refresh or not resolved_file.exists() or not details_file.exists()):
+        resolved_map, series_details = resolve_and_cache_abs_series(
+            user.id,
+            abs_series_cache,
+            refresh=bool(refresh),
+        )
+    else:
+        resolved_map = _load_abs_resolved_cache(user.id)
+        series_details = _load_abs_series_details_cache(user.id)
+
+    rows = _build_abs_import_rows(
+        subscribed_series_asins,
+        subscribed_book_asins,
+        abs_series_cache,
+        resolved_map,
+        subscribed_series_info=subscribed_series_info,
+        series_details=series_details,
+        merged_source_map=merged_source_map,
+    )
+    return abs_connected, True, rows
+
+
+@app.get("/import/abs", response_class=HTMLResponse)
+def import_from_abs(
+    request: Request,
+    refresh: int = 0,
+    q: str = "",
+    user: User = Depends(get_current_user),
+):
+    session = get_session()
+    try:
+        abs_connected, has_cache, rows = _get_user_abs_import_rows(
+            session,
+            user,
+            refresh=bool(refresh),
+            allow_resolve=True,
+        )
+    finally:
+        session.close()
+
+    unsubscribed_count = sum(1 for r in rows if not r["already_subscribed"])
+    return templates.TemplateResponse(
+        "import_abs.html",
+        {
+            "request": request,
+            "user": user,
+            "abs_connected": abs_connected,
+            "has_cache": has_cache,
+            "rows": rows,
+            "q": q,
+            "unsubscribed_count": unsubscribed_count,
+        },
+    )
+
+
+class _AbsSubscribePayload(BaseModel):
+    url: str
+
+
+@app.post("/import/abs/subscribe")
+def import_abs_subscribe(
+    request: Request,
+    payload: _AbsSubscribePayload,
+    user: User = Depends(get_current_user),
+):
+    session = get_session()
+    try:
+        series_id = _subscribe_to_url(session, user, payload.url)
+        series = session.get(Series, series_id)
+        _set_impacted_series(request, series_id)
+        return JSONResponse(
+            {
+                "ok": True,
+                "series_id": series_id,
+                "series_asin": series.asin if series else None,
+                "series_name": series.name if series else None,
+            }
+        )
+    except SeriesPageError as exc:
+        logger.warning("ABS import subscribe failed for %r (user %s): %s", payload.url, user.username, exc)
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("ABS import subscribe unexpected error for %r (user %s)", payload.url, user.username)
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        session.close()
+
+
+class _AbsMergePayload(BaseModel):
+    target_series_id: int
+    source_url: str
+
+
+def _link_sources_and_refresh(
+    session,
+    user: User,
+    target: Series,
+    source_entries: list[tuple[str, str | None]],
+) -> None:
+    existing_sources = {src.asin.upper() for src in target.sources}
+    added = False
+    for raw_asin, title in source_entries:
+        sa = raw_asin.upper()
+        if sa != target.asin.upper() and sa not in existing_sources:
+            session.add(SeriesSource(series_id=target.id, asin=sa, title=title, url=_series_url(sa)))
+            existing_sources.add(sa)
+            added = True
+    if added:
+        session.commit()
+
+    session.refresh(target, attribute_names=["sources"])
+    scraped = fetch_merged_series(target.url, [src.asin for src in target.sources if not src.is_primary])
+    update_series_from_scraped(session, target, scraped)
+    try:
+        reconcile_series_with_cached_asins(session, user.id, target)
+    except Exception:
+        logger.warning("Non-fatal error reconciling merged series %s", target.id, exc_info=True)
+
+
+def _merge_source_into_series(session, user: User, target_series_id: int, source_url: str) -> Series:
+    if _require_subscription(session, user, target_series_id) is None:
+        raise HTTPException(status_code=404, detail="Subscribed series not found")
+    target = session.get(Series, target_series_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Series not found")
+
+    _link_sources_and_refresh(session, user, target, [(extract_series_asin(source_url), None)])
+    return target
+
+
+@app.post("/import/abs/merge")
+def import_abs_merge(
+    request: Request,
+    payload: _AbsMergePayload,
+    user: User = Depends(get_current_user),
+):
+    session = get_session()
+    try:
+        target = _merge_source_into_series(session, user, payload.target_series_id, payload.source_url)
+        _set_impacted_series(request, target.id)
+        return JSONResponse(
+            {
+                "ok": True,
+                "series_id": target.id,
+                "target_asin": target.asin,
+                "target_name": target.name,
+            }
+        )
+    except HTTPException:
+        raise
+    except SeriesPageError as exc:
+        logger.warning(
+            "ABS import merge failed for %r -> series %s (user %s): %s",
+            payload.source_url,
+            payload.target_series_id,
+            user.username,
+            exc,
+        )
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("ABS import merge unexpected error")
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        session.close()
+
+
+def _book_slot_asins(book: Book) -> set[str]:
+    asins = {book.asin.upper()} if book.asin else set()
+    for ed in book.editions:
+        if ed.asin:
+            asins.add(ed.asin.upper())
+    return asins
+
+
+def _series_slot_asins(series: Series) -> set[str]:
+    asins: set[str] = set()
+    for b in series.books:
+        asins.update(_book_slot_asins(b))
+    return asins
+
+
+def _build_merge_candidates(session, user: User, target: Series) -> tuple[list[dict], list[dict]]:
+    target_book_asins = _series_slot_asins(target)
+    target_series_asins = {target.asin.upper()} | {s.asin.upper() for s in target.sources}
+
+    abs_siblings: dict[str, str] = {}
+    abs_cache = _load_abs_series_cache(user.id) or []
+    resolved_map = _load_abs_resolved_cache(user.id)
+    for entry in abs_cache:
+        entry_series_asins: set[str] = set()
+        for b in entry.get("books") or []:
+            a = (b.get("asin") or "").upper()
+            for m in resolved_map.get(a) or []:
+                sa = (m.get("series_asin") or "").upper()
+                if sa:
+                    entry_series_asins.add(sa)
+        if entry_series_asins & target_series_asins:
+            abs_name = entry.get("name") or "(Unnamed ABS series)"
+            for sa in entry_series_asins - target_series_asins:
+                abs_siblings.setdefault(sa, abs_name)
+
+    other_series = (
+        session.query(Series)
+        .join(Subscription)
+        .filter(Subscription.user_id == user.id, Series.id != target.id)
+        .order_by(Series.name)
+        .all()
+    )
+
+    suggested: list[dict] = []
+    others: list[dict] = []
+    for cand in other_series:
+        cand_book_asins = _series_slot_asins(cand)
+        shared_count = len(target_book_asins & cand_book_asins)
+        new_count = 0
+        for b in cand.books:
+            if not (_book_slot_asins(b) & target_book_asins):
+                new_count += 1
+        abs_name = abs_siblings.get(cand.asin.upper())
+        item = {
+            "id": cand.id,
+            "asin": cand.asin,
+            "name": cand.name,
+            "url": cand.url,
+            "book_count": len(cand.books),
+            "shared_count": shared_count,
+            "new_count": new_count,
+            "abs_name": abs_name,
+        }
+        if shared_count > 0 or abs_name:
+            suggested.append(item)
+        else:
+            others.append(item)
+
+    suggested.sort(key=lambda c: (-c["shared_count"], not bool(c["abs_name"]), c["name"].lower()))
+    others.sort(key=lambda c: c["name"].lower())
+    return suggested, others
+
+
+@app.get("/series/{series_id}/merge", response_class=HTMLResponse)
+def series_merge_page(request: Request, series_id: int, user: User = Depends(get_current_user)):
+    session = get_session()
+    try:
+        if _require_subscription(session, user, series_id) is None:
+            raise HTTPException(status_code=404, detail="Series not found")
+        target = session.get(Series, series_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Series not found")
+        suggested, others = _build_merge_candidates(session, user, target)
+        return templates.TemplateResponse(
+            "series_merge.html",
+            {
+                "request": request,
+                "user": user,
+                "series": target,
+                "suggested": suggested,
+                "others": others,
+                "error": None,
+            },
+        )
+    finally:
+        session.close()
+
+
+@app.post("/series/{series_id}/merge")
+def series_merge_submit(
+    request: Request,
+    series_id: int,
+    source_series_id: int = Form(...),
+    user: User = Depends(get_current_user),
+):
+    session = get_session()
+    try:
+        if series_id == source_series_id:
+            raise HTTPException(status_code=400, detail="Cannot merge a series into itself")
+        if _require_subscription(session, user, series_id) is None:
+            raise HTTPException(status_code=404, detail="Target series not found")
+        source_sub = _require_subscription(session, user, source_series_id)
+        if source_sub is None:
+            raise HTTPException(status_code=404, detail="Source series not found")
+        target = session.get(Series, series_id)
+        source = session.get(Series, source_series_id)
+        if target is None or source is None:
+            raise HTTPException(status_code=404, detail="Series not found")
+
+        preserved_by_asin = _snapshot_user_statuses(session, user.id, source)
+
+        source_entries = [(source.asin.upper(), source.name)] + [
+            (src.asin.upper(), src.title) for src in source.sources
+        ]
+        _link_sources_and_refresh(session, user, target, source_entries)
+        _apply_user_statuses(session, user.id, target, preserved_by_asin)
+
+        session.delete(source_sub)
+        session.commit()
+        remaining_subs = session.query(Subscription).filter_by(series_id=source.id).count()
+        if remaining_subs == 0:
+            session.delete(source)
+            session.commit()
+
+        _set_impacted_series(request, target.id)
+        return RedirectResponse(f"/series/{target.id}", status_code=303)
+    except SeriesPageError as exc:
+        logger.warning("Failed merging series %s into %s: %s", source_series_id, series_id, exc)
+        target = session.get(Series, series_id)
+        suggested, others = _build_merge_candidates(session, user, target) if target else ([], [])
+        return templates.TemplateResponse(
+            "series_merge.html",
+            {
+                "request": request,
+                "user": user,
+                "series": target,
+                "suggested": suggested,
+                "others": others,
+                "error": f"Merge failed: {exc}",
+            },
+            status_code=400,
+        )
+    finally:
+        session.close()
+
+
+def _snapshot_user_statuses(session, user_id: int, series: Series) -> dict[str, tuple[bool, bool, str | None]]:
+    preserved: dict[str, tuple[bool, bool, str | None]] = {}
+    book_ids = [b.id for b in series.books]
+    if not book_ids:
+        return preserved
+    statuses = {
+        s.book_id: s
+        for s in session.query(UserBookStatus)
+        .filter(UserBookStatus.user_id == user_id, UserBookStatus.book_id.in_(book_ids))
+        .all()
+    }
+    for b in series.books:
+        st = statuses.get(b.id)
+        if st and (st.acknowledged or st.in_library):
+            val = (bool(st.acknowledged), bool(st.in_library), st.matched_asin)
+            if b.asin:
+                preserved[b.asin.upper()] = val
+            for ed in b.editions:
+                if ed.asin:
+                    preserved.setdefault(ed.asin.upper(), val)
+    return preserved
+
+
+def _apply_user_statuses(
+    session,
+    user_id: int,
+    series: Series,
+    preserved: dict[str, tuple[bool, bool, str | None]],
+) -> None:
+    if not preserved:
+        return
+    session.refresh(series)
+    now = datetime.datetime.utcnow()
+    for b in series.books:
+        for a in _book_slot_asins(b):
+            if a in preserved:
+                ack, in_lib, m_asin = preserved[a]
+                st = (
+                    session.query(UserBookStatus)
+                    .filter_by(user_id=user_id, book_id=b.id)
+                    .first()
+                )
+                if st is None:
+                    session.add(
+                        UserBookStatus(
+                            user_id=user_id,
+                            book_id=b.id,
+                            acknowledged=ack,
+                            acknowledged_at=now if ack else None,
+                            in_library=in_lib,
+                            matched_asin=m_asin,
+                            checked_at=now if in_lib else None,
+                        )
+                    )
+                else:
+                    if ack and not st.acknowledged:
+                        st.acknowledged = True
+                        st.acknowledged_at = now
+                    if in_lib and not st.in_library:
+                        st.in_library = True
+                        st.matched_asin = m_asin
+                        st.checked_at = now
+                break
+    session.commit()
+
+
+def _split_series_source(session, user: User, target: Series, src: SeriesSource) -> Series | None:
+    """Removes `src` from `target`, prunes books on `target` that only belonged
+    to `src`, and re-subscribes `src.asin` as its own standalone Series while
+    preserving user statuses."""
+    src_asin = src.asin.upper()
+    preserved = _snapshot_user_statuses(session, user.id, target)
+
+    session.delete(src)
+    session.commit()
+    session.refresh(target, attribute_names=["sources"])
+
+    try:
+        remaining_scraped = fetch_merged_series(target.url, [s.asin for s in target.sources if not s.is_primary])
+        update_series_from_scraped(session, target, remaining_scraped)
+        remaining_asins = {b.asin.upper() for b in remaining_scraped.books if b.asin} | {
+            ed.asin.upper() for b in remaining_scraped.books for ed in b.editions if ed.asin
+        }
+        session.refresh(target)
+        for b in list(target.books):
+            if not (_book_slot_asins(b) & remaining_asins):
+                session.delete(b)
+        session.commit()
+    except SeriesPageError as exc:
+        logger.warning("Failed refreshing target series %s after splitting %s: %s", target.id, src_asin, exc)
+
+    split_series = None
+    try:
+        split_id = _subscribe_to_url(session, user, _series_url(src_asin))
+        split_series = session.get(Series, split_id)
+        if split_series is not None:
+            _apply_user_statuses(session, user.id, split_series, preserved)
+    except SeriesPageError as exc:
+        logger.warning("Failed re-subscribing split source %s: %s", src_asin, exc)
+    return split_series
+
+
+@app.post("/series/{series_id}/sources/{source_id}/delete")
+def delete_series_source(
+    request: Request,
+    series_id: int,
+    source_id: int,
+    user: User = Depends(get_current_user),
+):
+    session = get_session()
+    try:
+        if _require_subscription(session, user, series_id) is None:
+            raise HTTPException(status_code=404, detail="Subscribed series not found")
+        target = session.get(Series, series_id)
+        src = session.query(SeriesSource).filter_by(id=source_id, series_id=series_id).first()
+        if target is not None and src is not None and not src.is_primary:
+            _split_series_source(session, user, target, src)
+            _set_impacted_series(request, series_id)
+    finally:
+        session.close()
+    return RedirectResponse(f"/series/{series_id}", status_code=303)
 
 
 def _require_subscription(session, user: User, series_id: int) -> Subscription | None:
@@ -971,6 +1648,27 @@ def series_detail(
             .scalar()
         )
 
+        source_titles: dict[str, str] = {}
+        if series.sources:
+            resolved_cache = None
+            for src in series.sources:
+                if src.title:
+                    source_titles[src.asin] = src.title
+                else:
+                    if resolved_cache is None:
+                        resolved_cache = _load_abs_resolved_cache(user.id)
+                    found_title = next(
+                        (
+                            m["series_title"]
+                            for lst in resolved_cache.values()
+                            for m in (lst or [])
+                            if (m.get("series_asin") or "").upper() == src.asin.upper() and m.get("series_title")
+                        ),
+                        None,
+                    )
+                    if found_title:
+                        source_titles[src.asin] = found_title
+
         return templates.TemplateResponse(
             "series_detail.html",
             {
@@ -988,6 +1686,7 @@ def series_detail(
                 "abs_scanning": is_user_scanning(user.id),
                 "abs_last_scanned_at": abs_last_scanned_at,
                 "prowlarr_connected": prowlarr_connected,
+                "source_titles": source_titles,
             },
         )
     finally:

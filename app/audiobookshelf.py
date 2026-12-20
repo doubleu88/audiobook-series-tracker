@@ -98,5 +98,46 @@ class ABSClient:
                 page += 1
         return asins
 
+    def list_series_in_library(self, library_id: str) -> list[dict]:
+        """Fetch all series in an Audiobookshelf library with their book ASINs and sequences."""
+        series_list: list[dict] = []
+        page = 0
+        series_page_size = 500
+        with httpx.Client(timeout=TIMEOUT) as client:
+            while True:
+                data = self._get(
+                    f"/api/libraries/{library_id}/series",
+                    params={"limit": series_page_size, "page": page},
+                    client=client,
+                )
+                results = data.get("results", [])
+                for s in results:
+                    raw_books = s.get("books") or []
+                    books = []
+                    for b in raw_books:
+                        meta = (b.get("media") or {}).get("metadata") or {}
+                        asin = (meta.get("asin") or "").strip().upper()
+                        if not asin:
+                            continue
+                        books.append(
+                            {
+                                "asin": asin,
+                                "title": meta.get("title") or "",
+                                "sequence": b.get("sequence"),
+                            }
+                        )
+                    series_list.append(
+                        {
+                            "abs_series_id": s.get("id") or "",
+                            "name": s.get("name") or "",
+                            "total_book_count": len(raw_books),
+                            "books": books,
+                        }
+                    )
+                if len(results) < series_page_size:
+                    break
+                page += 1
+        return series_list
+
     def test_connection(self) -> None:
         self.list_libraries()

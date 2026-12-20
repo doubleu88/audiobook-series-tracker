@@ -58,6 +58,26 @@ class Series(Base):
     subscriptions: Mapped[list["Subscription"]] = relationship(
         back_populates="series", cascade="all, delete-orphan"
     )
+    sources: Mapped[list["SeriesSource"]] = relationship(
+        back_populates="series",
+        cascade="all, delete-orphan",
+        order_by="desc(SeriesSource.is_primary), SeriesSource.id",
+    )
+
+
+class SeriesSource(Base):
+    __tablename__ = "series_sources"
+    __table_args__ = (UniqueConstraint("series_id", "asin"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id", ondelete="CASCADE"), index=True)
+    asin: Mapped[str] = mapped_column(String, index=True)
+    title: Mapped[str | None] = mapped_column(String, nullable=True)
+    url: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
+    added_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=datetime.datetime.utcnow)
+
+    series: Mapped["Series"] = relationship(back_populates="sources")
 
 
 class Subscription(Base):
@@ -90,7 +110,7 @@ class Book(Base):
     __tablename__ = "books"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"))
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"), index=True)
     asin: Mapped[str] = mapped_column(String, index=True)
     title: Mapped[str] = mapped_column(String)
     position: Mapped[float | None] = mapped_column(nullable=True)

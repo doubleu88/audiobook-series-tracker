@@ -428,7 +428,7 @@ def test_cascade_delete_books_removes_user_book_status(db_session):
     assert db_session.get(UserBookStatus, status_id) is None
 
 
-def test_scan_detects_and_resolves_asin_mismatch(db_session):
+def test_scan_detects_and_resolves_asin_mismatch(db_session, tmp_path):
     """Library scan detects if a status record has a mismatched alien ASIN and re-evaluates it."""
     from app.models import Subscription
     from app.scheduler import run_scan_for_user
@@ -484,7 +484,8 @@ def test_scan_detects_and_resolves_asin_mismatch(db_session):
     mock_abs.list_asins_in_library.return_value = {"REAL01"}
 
     with patch("app.scheduler.get_session", return_value=db_session), \
-         patch("app.scheduler.ABSClient", return_value=mock_abs):
+         patch("app.scheduler.ABSClient", return_value=mock_abs), \
+         patch("app.scheduler.DATA_DIR", tmp_path):
         run_scan_for_user(user.id)
 
     # st1 should have detected the mismatch with ALIEN_A, but found REAL01 in ABS -> in_library=True, matched_asin=REAL01

@@ -7,7 +7,7 @@
     {% endif %}
   </td>
   <td class="series-name-cell">
-    <a href="{{ row.series.url }}" target="_blank" rel="noopener">{{ row.series.name }}</a>
+    <a href="/series/{{ row.series.id }}" title="View series books">{{ row.series.name }}</a>
     {% if row.muted %}<span title="Notifications muted">🔇</span>{% endif %}
   </td>
   <td>
@@ -17,9 +17,7 @@
       <span class="badge badge-ongoing">Ongoing</span>
     {% endif %}
   </td>
-  <td>
-    <a href="/series/{{ row.series.id }}" title="View series books">{{ row.watchlist_count }} / {{ row.released_count }}</a>
-  </td>
+  <td>{{ row.watchlist_count }} / {{ row.released_count }}</td>
   <td>
     {% if row.latest_released %}
       {{ row.latest_released.title }}

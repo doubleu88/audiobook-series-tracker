@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="block" style="margin-top: 1.5rem;">
+  <p><a href="/series/{{ series.id }}">&larr; Back to {{ series.name }}</a></p>
+  <div class="section-head">
+    <h2>🔗 Merge another series into {{ series.name }}</h2>
+  </div>
+  <p class="meta-muted">
+    Merging folds another subscribed series into <strong>{{ series.name }}</strong>: its books and Audible source are combined,
+    overlapping books are deduplicated, your library &amp; acknowledgement statuses are preserved, and the duplicate subscription is removed.
+  </p>
+
+  {% if error %}
+    <p class="error">{{ error }}</p>
+  {% endif %}
+
+  <h3 style="margin-top:1.25rem;">Suggested matches</h3>
+  {% if suggested %}
+    <p class="meta-muted" style="font-size:0.85rem;">
+      Subscribed series that share book ASINs with <strong>{{ series.name }}</strong> or appear together in your Audiobookshelf library.
+    </p>
+    <div class="series-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Series</th>
+            <th>Books</th>
+            <th>Connection</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in suggested %}
+          <tr>
+            <td class="series-name-cell"><a href="/series/{{ c.id }}">{{ c.name }}</a></td>
+            <td class="meta-muted cell-nowrap">{{ c.book_count }} book{{ "s" if c.book_count != 1 else "" }}</td>
+            <td>
+              {% if c.shared_count > 0 %}
+                <span class="badge badge-library">{{ c.shared_count }} shared book{{ "s" if c.shared_count != 1 else "" }}</span>
+              {% endif %}
+              {% if c.abs_name %}
+                <span class="badge badge-ongoing">In ABS: {{ c.abs_name }}</span>
+              {% endif %}
+              {% if c.new_count > 0 %}
+                <span class="meta-muted" style="font-size:0.82rem; margin-left:0.35rem;">+{{ c.new_count }} new</span>
+              {% endif %}
+            </td>
+            <td class="cell-nowrap">
+              <form method="post" action="/series/{{ series.id }}/merge"
+                    onsubmit="return confirm('Merge {{ c.name }} into {{ series.name }}?');">
+                <input type="hidden" name="source_series_id" value="{{ c.id }}">
+                <button class="btn btn-sm" type="submit">Merge into {{ series.name }}</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="empty-hint">No other subscribed series share book ASINs or an Audiobookshelf group with <strong>{{ series.name }}</strong>.</p>
+  {% endif %}
+
+  {% if others %}
+  <div style="margin-top: 1.5rem;">
+    <button type="button" class="btn btn-secondary btn-sm" id="toggle-all-merge-series">
+      Show all other subscribed series ({{ others|length }})
+    </button>
+
+    <div id="all-merge-series-wrap" style="display:none; margin-top:0.85rem;">
+      <div style="margin-bottom:0.65rem;">
+        <input type="search" id="all-merge-filter" placeholder="Filter subscribed series…" style="width:260px; font-size:0.85rem; padding:0.35rem 0.6rem;">
+      </div>
+      <div class="series-table-wrap">
+        <table id="all-merge-table">
+          <thead>
+            <tr>
+              <th>Series</th>
+              <th>Books</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for c in others %}
+            <tr data-name="{{ c.name|lower }}">
+              <td class="series-name-cell"><a href="/series/{{ c.id }}">{{ c.name }}</a></td>
+              <td class="meta-muted cell-nowrap">{{ c.book_count }} book{{ "s" if c.book_count != 1 else "" }}</td>
+              <td class="cell-nowrap">
+                <form method="post" action="/series/{{ series.id }}/merge"
+                      onsubmit="return confirm('Merge {{ c.name }} into {{ series.name }}?');">
+                  <input type="hidden" name="source_series_id" value="{{ c.id }}">
+                  <button class="btn btn-sm btn-secondary" type="submit">Merge into {{ series.name }}</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const btn = document.getElementById("toggle-all-merge-series");
+      const wrap = document.getElementById("all-merge-series-wrap");
+      const filter = document.getElementById("all-merge-filter");
+      const table = document.getElementById("all-merge-table");
+      if (!btn || !wrap) return;
+      btn.addEventListener("click", () => {
+        const open = wrap.style.display !== "none";
+        wrap.style.display = open ? "none" : "block";
+        btn.textContent = open
+          ? "Show all other subscribed series ({{ others|length }})"
+          : "Hide other subscribed series";
+        if (!open && filter) filter.focus();
+      });
+      if (filter && table) {
+        filter.addEventListener("input", () => {
+          const q = filter.value.trim().toLowerCase();
+          table.querySelectorAll("tbody tr").forEach((tr) => {
+            const name = tr.getAttribute("data-name") || "";
+            tr.style.display = (!q || name.includes(q)) ? "" : "none";
+          });
+        });
+      }
+    })();
+  </script>
+  {% endif %}
+</section>
+{% endblock %}
