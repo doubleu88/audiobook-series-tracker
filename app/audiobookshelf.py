@@ -98,6 +98,22 @@ class ABSClient:
                 page += 1
         return asins
 
+    @staticmethod
+    def _extract_sequence_for_series(series_name: str, series_name_field: str | None) -> str | None:
+        if not series_name or not series_name_field:
+            return None
+        target = series_name.strip().lower()
+        for part in str(series_name_field).split(","):
+            seg = part.strip()
+            if "#" not in seg:
+                continue
+            name_part, seq_part = seg.rsplit("#", 1)
+            if name_part.strip().lower() == target:
+                seq = seq_part.strip()
+                if seq:
+                    return seq
+        return None
+
     def list_series_in_library(self, library_id: str) -> list[dict]:
         """Fetch all series in an Audiobookshelf library with their book ASINs and sequences."""
         series_list: list[dict] = []
@@ -114,16 +130,26 @@ class ABSClient:
                 for s in results:
                     raw_books = s.get("books") or []
                     books = []
+                    missing_asin_books = []
                     for b in raw_books:
                         meta = (b.get("media") or {}).get("metadata") or {}
                         asin = (meta.get("asin") or "").strip().upper()
+                        seq = b.get("sequence") or self._extract_sequence_for_series(
+                            s.get("name") or "", meta.get("seriesName")
+                        )
                         if not asin:
+                            missing_asin_books.append(
+                                {
+                                    "title": meta.get("title") or "(Untitled book)",
+                                    "sequence": seq,
+                                }
+                            )
                             continue
                         books.append(
                             {
                                 "asin": asin,
                                 "title": meta.get("title") or "",
-                                "sequence": b.get("sequence"),
+                                "sequence": seq,
                             }
                         )
                     series_list.append(
@@ -132,6 +158,7 @@ class ABSClient:
                             "name": s.get("name") or "",
                             "total_book_count": len(raw_books),
                             "books": books,
+                            "missing_asin_books": missing_asin_books,
                         }
                     )
                 if len(results) < series_page_size:

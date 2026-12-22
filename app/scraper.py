@@ -714,10 +714,19 @@ def lookup_series_details(series_asins: list[str]) -> dict[str, dict]:
                         and x.get("relationship_to_product") == "child"
                     ]
                     child_asins = sorted({x["asin"].strip().upper() for x in rels if x.get("asin")})
+                    slots: dict[str, list[str]] = {}
+                    for x in rels:
+                        seq = (x.get("sequence") or "").strip()
+                        c_asin = (x.get("asin") or "").strip().upper()
+                        if seq and c_asin:
+                            bucket = slots.setdefault(seq, [])
+                            if c_asin not in bucket:
+                                bucket.append(c_asin)
                     distinct_seqs = {x.get("sequence") for x in rels if x.get("sequence")}
                     details[s_asin] = {
                         "title": p.get("title") or s_asin,
                         "child_asins": child_asins,
+                        "slots": slots,
                         "child_count": len(rels),
                         "sequence_count": len(distinct_seqs) or len(rels),
                     }
@@ -741,12 +750,16 @@ def resolve_abs_series_batch(
     details = dict(series_details or {})
     queried_asins: set[str] = {k.upper() for k in resolved.keys()}
 
-    # Backfill details for any series already in resolved_map but missing from details
+    # Backfill details for any series already in resolved_map but missing from details (or lacking slots)
     existing_series_asins = [
         entry["series_asin"].upper()
         for lst in resolved.values()
         for entry in (lst or [])
-        if entry.get("series_asin") and entry["series_asin"].upper() not in details
+        if entry.get("series_asin")
+        and (
+            entry["series_asin"].upper() not in details
+            or "slots" not in details[entry["series_asin"].upper()]
+        )
     ]
     if existing_series_asins:
         details.update(lookup_series_details(existing_series_asins))

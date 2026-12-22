@@ -60,13 +60,13 @@
           <span id="abs-series-last-scanned-text">Last refreshed from Audiobookshelf: {{ abs_last_scanned_at.strftime("%Y-%m-%d") if abs_last_scanned_at else "never" }}</span>
           <span>&middot;</span>
           <span id="abs-series-action-wrap">
-            {% if abs_scanning %}
-            <a href="/account/integrations?return_to=/series/{{ series.id }}">⏳ ABS scanning...</a>
-            {% else %}
-            <a href="/account/integrations?return_to=/series/{{ series.id }}" style="display: inline-flex; align-items: center; gap: 0.25rem;">
-              Update <span class="badge badge-library" style="vertical-align: middle;">✅ In library</span> &rarr;
-            </a>
-            {% endif %}
+            <form method="post" action="/account/library-status/refresh" class="inline abs-inline-scan-form" style="display: inline-flex; align-items: center;">
+              <input type="hidden" name="return_to" value="/series/{{ series.id }}">
+              <button class="btn btn-sm btn-outline abs-inline-scan-btn{% if abs_scanning %} is-scanning{% endif %}" type="submit" {% if abs_scanning %}disabled{% endif %}>
+                <span class="scan-label-idle">🔄 Update <span class="badge badge-library" style="vertical-align: middle;">✅ In library</span></span>
+                <span class="scan-label-active">⏳ ABS scanning (100%)...</span>
+              </button>
+            </form>
           </span>
         </div>
         {% else %}

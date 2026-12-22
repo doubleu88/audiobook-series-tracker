@@ -457,3 +457,230 @@ def test_split_series_source_prunes_books_and_resubscribes_with_status():
     st = session.query(UserBookStatus).filter_by(user_id=user.id, book_id=split_series.books[0].id).first()
     assert st is not None and st.acknowledged is True and st.in_library is True
     session.close()
+
+
+def test_build_abs_import_rows_computes_slot_grouped_completion_filters():
+    abs_cache = [
+        {"abs_series_id": "1", "name": "Missing Book 1 Only", "total_book_count": 2, "books": [{"asin": "B0B2US"}, {"asin": "B0B3US"}]},
+        {"abs_series_id": "2", "name": "Has All Multi-Edition", "total_book_count": 2, "books": [{"asin": "B0B1UK"}, {"asin": "B0B2US"}]},
+        {"abs_series_id": "3", "name": "Missing Book 1 And 3", "total_book_count": 1, "books": [{"asin": "B0B2US"}]},
+    ]
+    resolved_map = {
+        "B0B2US": [{"series_asin": "B0SER1", "series_title": "S1", "series_url": "u1", "cover_image": None}],
+        "B0B1UK": [{"series_asin": "B0SER2", "series_title": "S2", "series_url": "u2", "cover_image": None}],
+    }
+    # B0SER1: slots 1,2,3 (slot 1 has US+UK editions); row 1 owns 2,3 -> missing only 1
+    # B0SER2: slots 1,2 (slot 1 has US+UK); row 2 owns 1(UK)+2 -> 0 missing
+    series_details = {
+        "B0SER1": {"slots": {"1": ["B0B1US", "B0B1UK"], "2": ["B0B2US"], "3": ["B0B3US"]}, "sequence_count": 3},
+        "B0SER2": {"slots": {"1": ["B0B1US", "B0B1UK"], "2": ["B0B2US"]}, "sequence_count": 2},
+    }
+    rows = _build_abs_import_rows(
+        subscribed_series_asins={},
+        subscribed_book_asins={},
+        abs_series_cache=abs_cache,
+        resolved_map={
+            "B0B2US": [{"series_asin": "B0SER1", "series_title": "S1", "series_url": "u1", "cover_image": None}],
+            "B0B1UK": [{"series_asin": "B0SER2", "series_title": "S2", "series_url": "u2", "cover_image": None}],
+        },
+        series_details=series_details,
+    )
+    by_name = {r["abs_name"]: r for r in rows}
+
+    r1 = by_name["Missing Book 1 Only"]
+    assert r1["series_has_owned"] is True
+    assert r1["series_needed_count"] == 1
+    assert r1["series_missing_first"] is True
+    assert r1["series_missing_only_first"] is True
+
+    r2 = by_name["Has All Multi-Edition"]
+    assert r2["series_has_owned"] is True
+    assert r2["series_needed_count"] == 0
+    assert r2["series_missing_first"] is False
+
+    r3 = by_name["Missing Book 1 And 3"]
+    assert r3["series_has_owned"] is True
+    assert r3["series_needed_count"] == 2
+    assert r3["series_missing_first"] is True
+    assert r3["series_missing_only_first"] is False
+
+    # Range bundle '1-3' shouldn't mark series as missing book 1 when 1, 2, 3 are owned
+    bundle_rows = _build_abs_import_rows(
+        subscribed_series_asins={},
+        subscribed_book_asins={},
+        abs_series_cache=[
+            {
+                "abs_series_id": "4",
+                "name": "A Dream of Wings & Flame",
+                "total_book_count": 3,
+                "books": [{"asin": "B0B1"}, {"asin": "B0B2"}, {"asin": "B0B3"}],
+            }
+        ],
+        resolved_map={"B0B1": [{"series_asin": "B0BD4", "series_title": "Wings", "series_url": "u", "cover_image": None}]},
+        series_details={
+            "B0BD4": {
+                "slots": {"1": ["B0B1"], "2": ["B0B2"], "3": ["B0B3"], "1-3": ["B0BUNDLE"]},
+                "sequence_count": 4,
+            }
+        },
+    )
+    assert bundle_rows[0]["series_needed_count"] == 0
+    assert bundle_rows[0]["series_missing_first"] is False
+
+
+def test_extract_sequence_for_series():
+    assert ABSClient._extract_sequence_for_series("Age of Darkness", "Age of Darkness #0.5") == "0.5"
+    assert ABSClient._extract_sequence_for_series("Age of Darkness", "Other #2, age of darkness #1") == "1"
+    assert ABSClient._extract_sequence_for_series("Missing", "Other #2") is None
+    assert ABSClient._extract_sequence_for_series("NoSeq", "NoSeq") is None
+    assert ABSClient._extract_sequence_for_series("NoSeq", None) is None
+
+
+def test_is_non_integer_sequence():
+    from app.main import _is_non_integer_sequence
+
+    assert _is_non_integer_sequence("0.5") is True
+    assert _is_non_integer_sequence("1.5") is True
+    assert _is_non_integer_sequence("1") is False
+    assert _is_non_integer_sequence("1.0") is False
+    assert _is_non_integer_sequence("") is False
+    assert _is_non_integer_sequence(None) is False
+
+
+def test_compute_slot_breakdown_dramatized_elsewhere_alt_and_missing():
+    from app.main import _compute_slot_breakdown
+
+    sd = {
+        "slots": {
+            "1": ["A1", "A1_ALT"],
+            "1, Dramatized Adaptation": ["A1_GA"],
+            "2": ["A2"],
+            "2, Dramatized Adaptation, Part 1": ["A2_P1"],
+            "2, Dramatized Adaptation, Part 2": ["A2_P2"],
+            "3": ["A3"],
+        },
+        "sequence_count": 6,
+    }
+    sb = _compute_slot_breakdown(
+        sd,
+        row_asins={"A1", "A1_GA", "A2"},
+        all_owned={"A1", "A1_GA", "A2", "A3"},
+        asin_to_series_info={"A3": [{"abs_series_id": "other-id", "name": "Other ABS"}]},
+    )
+    # 5 normalized slots: "1" (collapses standalone Dramatized), "2", "2 ... Part 1", "2 ... Part 2", "3"
+    assert sb["slot_count"] == 5
+    assert sb["matched_slots"] == 2
+    assert sb["extra_editions"] == 1
+    assert sb["elsewhere_slots"] == 1
+    assert sb["elsewhere_details"] == [
+        {"slot": "3", "asins": ["A3"], "locations": [{"abs_series_id": "other-id", "name": "Other ABS"}]}
+    ]
+    assert len(sb["unmatched_slots"]) == 2
+    assert {u["slot"] for u in sb["unmatched_slots"]} == {
+        "2, Dramatized Adaptation, Part 1",
+        "2, Dramatized Adaptation, Part 2",
+    }
+
+
+def test_build_abs_import_rows_relationships_novellas_misassigned_and_dismissed():
+    abs_series_cache = [
+        {
+            "abs_series_id": "parent",
+            "name": "Umbrella",
+            "total_book_count": 5,
+            "books": [
+                {"asin": "P1", "title": "P1", "sequence": "1"},
+                {"asin": "P2", "title": "P2", "sequence": "2"},
+                {"asin": "P3", "title": "P3", "sequence": "3"},
+                {"asin": "P4", "title": "P4", "sequence": "4"},
+                {"asin": "P5", "title": "P5", "sequence": "5"},
+            ],
+        },
+        {
+            "abs_series_id": "child",
+            "name": "Sub",
+            "total_book_count": 2,
+            "books": [
+                {"asin": "P1", "title": "P1", "sequence": "1"},
+                {"asin": "P2", "title": "P2", "sequence": "2"},
+            ],
+        },
+        {
+            "abs_series_id": "dark",
+            "name": "Age of Darkness",
+            "total_book_count": 4,
+            "books": [
+                {"asin": "D05", "title": "Of Gods and Men", "sequence": "0.5"},
+                {"asin": "D1", "title": "Battlemage", "sequence": "1"},
+                {"asin": "D2", "title": "Bloodmage", "sequence": "2"},
+                {"asin": "D3", "title": "Chaosmage", "sequence": "3"},
+            ],
+        },
+        {
+            "abs_series_id": "multi",
+            "name": "Multi Perfect",
+            "total_book_count": 2,
+            "books": [
+                {"asin": "M1", "title": "M1", "sequence": "1"},
+                {"asin": "M2", "title": "M2", "sequence": "2"},
+            ],
+        },
+        {
+            "abs_series_id": "z0",
+            "name": "Zer0es",
+            "total_book_count": 2,
+            "books": [
+                {"asin": "ZW1", "title": "Zeroes", "sequence": "1"},
+                {"asin": "ZW2", "title": "Invasive", "sequence": "2"},
+            ],
+        },
+        {
+            "abs_series_id": "z1",
+            "name": "Zeroes",
+            "total_book_count": 3,
+            "books": [
+                {"asin": "ZS1", "title": "Zeroes", "sequence": "1"},
+                {"asin": "ZS2", "title": "Swarm", "sequence": "2"},
+                {"asin": "ZW1", "title": "Zeroes", "sequence": "3"},
+            ],
+        },
+    ]
+    resolved_map = {
+        "D1": [{"series_asin": "SDARK", "series_title": "Age of Darkness", "series_url": "u", "cover_image": None}],
+        "M1": [{"series_asin": "SM1", "series_title": "Series One", "series_url": "u1", "cover_image": None}],
+        "M2": [{"series_asin": "SM2", "series_title": "Series Two", "series_url": "u2", "cover_image": None}],
+        "ZW1": [{"series_asin": "SZ0", "series_title": "Zer0es", "series_url": "uz0", "cover_image": None}],
+        "ZS1": [{"series_asin": "SZ1", "series_title": "Zeroes", "series_url": "uz1", "cover_image": None}],
+    }
+    series_details = {
+        "SDARK": {"child_asins": ["D1", "D2", "D3"], "slots": {"1": ["D1"], "2": ["D2"], "3": ["D3"]}, "sequence_count": 3},
+        "SM1": {"child_asins": ["M1"], "slots": {"1": ["M1"]}, "sequence_count": 1},
+        "SM2": {"child_asins": ["M2"], "slots": {"1": ["M2"]}, "sequence_count": 1},
+        "SZ0": {"child_asins": ["ZW1", "ZW2"], "slots": {"1": ["ZW1"], "2": ["ZW2"]}, "sequence_count": 2},
+        "SZ1": {"child_asins": ["ZS1", "ZS2"], "slots": {"1": ["ZS1"], "2": ["ZS2"]}, "sequence_count": 2},
+    }
+
+    rows = _build_abs_import_rows(
+        subscribed_series_asins={},
+        subscribed_book_asins={},
+        abs_series_cache=abs_series_cache,
+        resolved_map=resolved_map,
+        series_details=series_details,
+        dismissed_ids={"multi"},
+    )
+    by_id = {r["abs_series_id"]: r for r in rows}
+
+    assert [s["abs_series_id"] for s in by_id["parent"]["sub_abs_series"]] == ["child"]
+    assert by_id["parent"]["sub_covered_count"] == 2
+    assert [p["abs_series_id"] for p in by_id["child"]["parent_abs_series"]] == ["parent"]
+
+    assert by_id["dark"]["unmatched_asin_count"] == 0
+    assert [b["asin"] for b in by_id["dark"]["optional_unmatched_books"]] == ["D05"]
+    assert by_id["dark"]["is_perfect_match"] is True
+
+    assert by_id["multi"]["is_perfect_match"] is True
+    assert by_id["multi"]["dismissed"] is True
+
+    z0_match_under_z1 = next(m for m in by_id["z1"]["matches"] if m["series_asin"] == "SZ0")
+    assert z0_match_under_z1["likely_misassigned"]["abs_series_id"] == "z0"
+    assert z0_match_under_z1["likely_misassigned"]["overlap_count"] == 2

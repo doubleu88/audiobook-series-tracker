@@ -184,3 +184,16 @@ class UserBookStatus(Base):
 
     user: Mapped["User"] = relationship(back_populates="book_statuses")
     book: Mapped["Book"] = relationship(back_populates="statuses")
+
+
+class DismissedAbsSeries(Base):
+    """Per-user dismissal flag for an Audiobookshelf series on the /import/abs triage view.
+    Independent of Series/Subscription/ended/muted so non-subscribed series can be dismissed too."""
+
+    __tablename__ = "dismissed_abs_series"
+    __table_args__ = (UniqueConstraint("user_id", "abs_series_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    abs_series_id: Mapped[str] = mapped_column(String, index=True)
+    dismissed_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=datetime.datetime.utcnow)

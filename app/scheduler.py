@@ -763,7 +763,8 @@ def reconcile_series_with_cached_asins(session, user_id: int, series: Series) ->
     if not cached:
         return 0
     now = datetime.datetime.utcnow()
-    book_ids = [b.id for b in series.books]
+    books = session.query(Book).filter_by(series_id=series.id).all()
+    book_ids = [b.id for b in books]
     if not book_ids:
         return 0
 
@@ -778,7 +779,7 @@ def reconcile_series_with_cached_asins(session, user_id: int, series: Series) ->
     }
 
     matching_updates: list[tuple[Book, bool, str | None]] = []
-    for b in series.books:
+    for b in books:
         slot_asins = {b.asin.upper()} if b.asin else set()
         for ed in b.editions:
             if ed.asin:

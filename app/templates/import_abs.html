@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="block" style="margin-top: 1.5rem;">
-  <p><a href="/search">&larr; Back to search</a> &middot; <a href="/import">Bulk text import</a></p>
+  <p><a href="{{ return_to or '/' }}">&larr; Return to previous page</a></p>
   <div class="section-head">
     <h2>
       📚 Import from Audiobookshelf
@@ -9,21 +9,49 @@
         <span class="meta-muted">({{ unsubscribed_count }} unsubscribed / {{ rows|length }} total)</span>
       {% endif %}
     </h2>
-    {% if has_cache and rows %}
-    <div style="display:flex; align-items:center; gap:0.85rem; flex-wrap:wrap;">
-      <label class="meta-muted" style="display:flex; align-items:center; gap:0.35rem; font-size:0.85rem; cursor:pointer;">
-        <input type="checkbox" id="abs-import-hide-subscribed" checked>
-        Hide already subscribed
-      </label>
-      <a class="btn btn-secondary" href="/import/abs?refresh=1">Refresh Audible matches</a>
+    <div style="display:flex; align-items:flex-start; gap:1rem; flex-wrap:wrap;">
+      {% if has_cache and rows %}
+      <div style="display:flex; flex-direction:column; gap:0.25rem;">
+        <label class="meta-muted" style="display:flex; align-items:center; gap:0.35rem; font-size:0.85rem; cursor:pointer;">
+          <input type="checkbox" id="abs-import-hide-subscribed" checked>
+          Hide already subscribed
+        </label>
+        <label class="meta-muted" style="display:flex; align-items:center; gap:0.35rem; font-size:0.85rem; cursor:pointer;">
+          <input type="checkbox" id="abs-import-hide-perfect">
+          Hide perfect matches
+        </label>
+        <label class="meta-muted" style="display:flex; align-items:center; gap:0.35rem; font-size:0.85rem; cursor:pointer;" title="Resets to hidden on reload">
+          <input type="checkbox" id="abs-import-show-dismissed">
+          Show dismissed only (<span id="abs-dismissed-count">{{ dismissed_count }}</span>)
+        </label>
+      </div>
+      {% endif %}
+      {% if abs_connected %}
+      <div class="meta-muted" id="abs-series-status-wrap"
+           data-last-scanned="{{ last_scanned_at.strftime('%Y-%m-%d %H:%M UTC') if last_scanned_at else '' }}"
+           data-scanning="{{ 'true' if abs_scanning else 'false' }}"
+           style="display:flex; flex-direction:column; align-items:flex-end; gap:0.2rem; font-size:0.82rem;">
+        <span id="abs-series-action-wrap">
+          <form method="post" action="/account/library-status/refresh" class="inline abs-inline-scan-form" style="display:inline-flex; align-items:center;">
+            <input type="hidden" name="return_to" value="/import/abs">
+            <button class="btn btn-sm btn-outline abs-inline-scan-btn{% if abs_scanning %} is-scanning{% endif %}" type="submit" {% if abs_scanning %}disabled{% endif %}>
+              <span class="scan-label-idle">🔄 Resync from ABS</span>
+              <span class="scan-label-active">⏳ ABS scanning (100%)...</span>
+            </button>
+          </form>
+        </span>
+        {% if last_scanned_at %}
+          <span id="abs-series-last-scanned-text" style="font-size:0.75rem;">Last ABS sync: {{ last_scanned_at.strftime("%Y-%m-%d") }}</span>
+        {% endif %}
+      </div>
+      {% endif %}
     </div>
-    {% endif %}
   </div>
 
   {% if not abs_connected %}
-    <p class="empty-hint">Audiobookshelf isn't connected yet. Configure it on the <a href="/integrations">Integrations</a> page first.</p>
+    <p class="empty-hint">Audiobookshelf isn't connected yet. Configure it on the <a href="/account/integrations">Integrations</a> page first.</p>
   {% elif not has_cache %}
-    <p class="empty-hint">No Audiobookshelf series cache yet. Run <strong>Scan library</strong> on the <a href="/integrations">Integrations</a> page first, then come back here.</p>
+    <p class="empty-hint">No Audiobookshelf series cache yet. Click <strong>Resync from ABS</strong> above to scan your library.</p>
   {% elif not rows %}
     <p class="empty-hint">No series were found in your Audiobookshelf library.</p>
   {% else %}
@@ -36,11 +64,21 @@
       .abs-merge-dimmed { opacity: 0.25; pointer-events: none; transition: opacity 0.15s ease; }
       tr.abs-merge-active { background: var(--surface); box-shadow: inset 0 0 0 2px var(--accent); }
       tr.abs-merge-active .abs-series-checkbox { outline: 2px solid var(--accent); outline-offset: 2px; transform: scale(1.15); }
+      tr[id^="abs-series-"] { scroll-margin-top: 5rem; }
+      tr[id^="abs-series-"]:target { background: var(--surface-hover); box-shadow: inset 0 0 0 2px var(--accent); }
     </style>
 
     <form method="post" action="/import/confirm" id="abs-import-form">
-      <div id="abs-import-controls" style="margin-bottom: 0.75rem; display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+      <div id="abs-import-controls" style="margin-bottom: 0.75rem; display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap; justify-content:space-between;">
         <button class="btn" type="submit">Subscribe selected</button>
+        <div class="chip-island" id="abs-series-chip-island" role="group" aria-label="Filter by series completion">
+          <button type="button" class="filter-chip" data-abs-series-filter="missing_1_2" aria-pressed="false" title="Show ABS series where you own at least 1 book and at most N Audible slots remain">
+            Missing 1–<select id="abs-max-missing-select" class="chip-select" aria-label="Maximum missing books in series"><option value="2">2</option></select> books <span class="chip-count" id="abs-chip-count-missing-1-2"></span>
+          </button>
+          <button type="button" class="filter-chip" data-abs-series-filter="missing_first" aria-pressed="false" title="Show ABS series where you own at least 1 book and only the first book is missing">
+            Missing first book <span class="chip-count" id="abs-chip-count-missing-first"></span>
+          </button>
+        </div>
       </div>
 
       <div class="series-table-wrap">
@@ -49,16 +87,22 @@
             <tr>
               <th style="width: 48px;"></th>
               <th data-sort-index="1">ABS Series</th>
-              <th data-sort-index="2" class="cell-nowrap">In ABS</th>
-              <th data-sort-index="3">Audible Series</th>
+              <th data-sort-index="2">Audible Series</th>
               <th class="cell-nowrap">Action</th>
             </tr>
           </thead>
           <tbody>
             {% for row in rows %}
-            <tr data-series-name="{{ row.abs_name|lower }}"
+            <tr id="abs-series-{{ row.abs_series_id }}"
+                data-series-name="{{ row.abs_name|lower }}"
                 data-search-text="{{ row.abs_name|lower }} {% for m in row.matches %}{{ m.series_title|lower }} {{ m.series_asin|lower }} {% endfor %}"
-                data-subscribed="{{ 'true' if row.already_subscribed else 'false' }}">
+                data-subscribed="{{ 'true' if row.already_subscribed else 'false' }}"
+                data-perfect-match="{{ 'true' if row.is_perfect_match else 'false' }}"
+                data-dismissed="{{ 'true' if row.dismissed else 'false' }}"
+                data-series-has-owned="{{ 'true' if row.series_has_owned else 'false' }}"
+                data-series-needed-count="{{ row.series_needed_count }}"
+                data-series-missing-first="{{ 'true' if row.series_missing_first else 'false' }}"
+                data-series-missing-only-first="{{ 'true' if row.series_missing_only_first else 'false' }}">
               <td>
                 {% if row.cover %}
                   <img class="cover-sm" src="{{ row.cover }}" alt="">
@@ -66,8 +110,33 @@
                   <div class="cover-sm-placeholder">📖</div>
                 {% endif %}
               </td>
-              <td class="series-name-cell">{{ row.abs_name }}</td>
-              <td class="meta-muted cell-nowrap">{{ row.total_book_count }} book{{ "s" if row.total_book_count != 1 else "" }}</td>
+              <td class="series-name-cell">
+                <div>{{ row.abs_name }}</div>
+                <div class="meta-muted" style="font-size:0.8rem; font-weight:normal; margin-top:0.15rem;">
+                  {{ row.total_book_count }} book{{ "s" if row.total_book_count != 1 else "" }} on ABS{% if row.missing_asin_count %} &middot; {% if row.missing_asin_books %}<details style="display:inline-block; vertical-align:baseline; font-size:inherit;"><summary style="display:inline; cursor:pointer; color:var(--accent); text-decoration:underline dotted; font-size:inherit;">{{ row.missing_asin_count }} missing ASIN</summary><ul style="margin:0.35rem 0 0.25rem; padding:0.4rem 0.6rem 0.4rem 1.4rem; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); font-size:0.78rem; user-select:text;">{% for mb in row.missing_asin_books %}<li style="margin:0.15rem 0;">{{ mb.title }}{% if mb.sequence %} (#{{ mb.sequence }}){% endif %}</li>{% endfor %}</ul></details>{% else %}{{ row.missing_asin_count }} missing ASIN{% endif %}{% endif %}{% if row.unmatched_asin_count %} &middot; <details style="display:inline-block; vertical-align:baseline; font-size:inherit;"><summary style="display:inline; cursor:pointer; color:var(--accent); text-decoration:underline dotted; font-size:inherit;">{{ row.unmatched_asin_count }} unmatched</summary><ul style="margin:0.35rem 0 0.25rem; padding:0.4rem 0.6rem 0.4rem 1.4rem; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); font-size:0.78rem; user-select:text;">{% for ub in row.unmatched_books %}<li style="margin:0.15rem 0;"><code style="user-select:all;">{{ ub.asin }}</code> &mdash; {{ ub.title }}{% if ub.sequence %} (#{{ ub.sequence }}){% endif %}</li>{% endfor %}</ul></details>{% endif %}{% if row.optional_unmatched_books %} &middot; <details style="display:inline-block; vertical-align:baseline; font-size:inherit;"><summary style="display:inline; cursor:pointer; color:var(--text-muted); text-decoration:underline dotted; font-size:inherit;">{{ row.optional_unmatched_books|length }} novella{{ "s" if row.optional_unmatched_books|length != 1 else "" }} not on Audible</summary><ul style="margin:0.35rem 0 0.25rem; padding:0.4rem 0.6rem 0.4rem 1.4rem; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); font-size:0.78rem; user-select:text;">{% for ub in row.optional_unmatched_books %}<li style="margin:0.15rem 0;"><code style="user-select:all;">{{ ub.asin }}</code> &mdash; {{ ub.title }} (#{{ ub.sequence }})</li>{% endfor %}</ul></details>{% endif %}
+                </div>
+                {% if row.dup_abs_series %}
+                <div class="meta-muted" style="font-size:0.78rem; font-weight:normal; margin-top:0.15rem;">
+                  duplicate of {% for other in row.dup_abs_series %}{% if not loop.first %}, {% endif %}<a href="#abs-series-{{ other.abs_series_id }}">{{ other.name }}</a> ({{ other.overlap_count }}/{{ other.other_count }}){% endfor %}
+                </div>
+                {% endif %}
+                {% if row.parent_abs_series %}
+                <div class="meta-muted" style="font-size:0.78rem; font-weight:normal; margin-top:0.15rem;">
+                  part of {% for other in row.parent_abs_series %}{% if not loop.first %}, {% endif %}<a href="#abs-series-{{ other.abs_series_id }}">{{ other.name }}</a> ({{ other.overlap_count }}/{{ other.other_count }}){% endfor %}
+                </div>
+                {% endif %}
+                {% if row.sub_abs_series %}
+                <div class="meta-muted" style="font-size:0.78rem; font-weight:normal; margin-top:0.15rem;">
+                  subseries: {% for other in row.sub_abs_series %}{% if not loop.first %}, {% endif %}<a href="#abs-series-{{ other.abs_series_id }}">{{ other.name }}</a> ({{ other.overlap_count }}){% endfor %}{% if row.sub_abs_series_extra %}, +{{ row.sub_abs_series_extra }} more{% endif %}
+                  <span title="Books covered by listed subseries">({{ row.sub_covered_count }}/{{ row.asin_count }} in {{ row.sub_abs_series_total }} subseries)</span>
+                </div>
+                {% endif %}
+                {% if row.overlapping_abs_series %}
+                <div class="meta-muted" style="font-size:0.78rem; font-weight:normal; margin-top:0.15rem;">
+                  see also {% for other in row.overlapping_abs_series %}{% if not loop.first %}, {% endif %}<a href="#abs-series-{{ other.abs_series_id }}">{{ other.name }}</a> ({{ other.overlap_count }}){% endfor %}
+                </div>
+                {% endif %}
+              </td>
               <td class="abs-series-info-cell">
                 {% if row.matches %}
                   {% for m in row.matches %}
@@ -86,7 +155,12 @@
                       <span class="meta-muted" style="font-size:0.8rem;">({{ m.series_asin }})</span>
                       {% if m.book_count %}
                         <span class="meta-muted" style="font-size:0.8rem;">
-                          &middot; {{ m.book_count }} on Audible{% if m.overlap_count is not none %}, {{ m.overlap_count }} matched{% endif %}
+                          &middot; {{ m.book_count }} on Audible{% if m.matched_slots is not none %} &middot; {{ m.matched_slots }}/{{ m.book_count }} matched{% if m.extra_editions %} (+{{ m.extra_editions }} alt edition{{ "s" if m.extra_editions != 1 else "" }}){% endif %}{% if m.elsewhere_slots %} &middot; <details style="display:inline-block; vertical-align:baseline; font-size:inherit;"><summary style="display:inline; cursor:pointer; color:var(--accent); text-decoration:underline dotted; font-size:inherit;">{{ m.elsewhere_slots }} elsewhere</summary><ul style="margin:0.35rem 0 0.25rem; padding:0.4rem 0.6rem 0.4rem 1.4rem; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); font-size:0.78rem; user-select:text;">{% for ew in m.elsewhere_details %}<li style="margin:0.15rem 0;">Book {{ ew.slot }}: {% for a in ew.asins %}{% if not loop.first %}, {% endif %}<code style="user-select:all;">{{ a }}</code>{% endfor %}{% if ew.locations %} &mdash; {% for loc in ew.locations %}{% if not loop.first %}, {% endif %}<a href="#abs-series-{{ loc.abs_series_id }}">{{ loc.name }}</a>{% endfor %}{% else %} &mdash; <em>no series in ABS</em>{% endif %}</li>{% endfor %}</ul></details>{% endif %}{% elif m.overlap_count is not none %}, {{ m.overlap_count }} matched{% endif %}{% if m.unmatched_slots %} &middot; <details style="display:inline-block; vertical-align:baseline; font-size:inherit;"><summary style="display:inline; cursor:pointer; color:var(--accent); text-decoration:underline dotted; font-size:inherit;">{{ m.unmatched_slots|length }} missing</summary><ul style="margin:0.35rem 0 0.25rem; padding:0.4rem 0.6rem 0.4rem 1.4rem; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); font-size:0.78rem; user-select:text;">{% for us in m.unmatched_slots %}<li style="margin:0.15rem 0;">Book {{ us.slot }}: {% for a in us.asins %}{% if not loop.first %}, {% endif %}<code style="user-select:all;">{{ a }}</code> <a href="https://www.audible.com/pd/{{ a }}" target="_blank" rel="noopener" title="Open on Audible">↗</a>{% endfor %}</li>{% endfor %}</ul></details>{% endif %}
+                        </span>
+                      {% endif %}
+                      {% if m.likely_misassigned %}
+                        <span style="font-size:0.78rem; color:#d97706;" title="Book ASIN {{ m.likely_misassigned.sample_asin }} may belong in {{ m.likely_misassigned.abs_name }} ({{ m.likely_misassigned.overlap_count }} matched there)">
+                          &middot; ⚠️ likely in <a href="#abs-series-{{ m.likely_misassigned.abs_series_id }}">{{ m.likely_misassigned.abs_name }}</a> ({{ m.likely_misassigned.overlap_count }})
                         </span>
                       {% endif %}
                     </div>
@@ -133,6 +207,15 @@
                 {% else %}
                   <a class="link" href="/search?q={{ row.abs_name|urlencode }}">Search</a>
                 {% endif %}
+                {% if row.abs_series_id %}
+                  <div style="margin-top:0.25rem;">
+                    <button class="link abs-dismiss-btn"
+                            type="button"
+                            data-abs-series-id="{{ row.abs_series_id }}"
+                            data-dismissed="{{ 'true' if row.dismissed else 'false' }}"
+                            style="font-size:0.78rem; color:var(--text-muted);">{{ "Restore" if row.dismissed else "Dismiss" }}</button>
+                  </div>
+                {% endif %}
               </td>
             </tr>
             {% endfor %}
@@ -144,23 +227,197 @@
     <script>
       (function () {
         const toggle = document.getElementById("abs-import-hide-subscribed");
+        const hidePerfectToggle = document.getElementById("abs-import-hide-perfect");
+        const showDismissedToggle = document.getElementById("abs-import-show-dismissed");
+        const dismissedCountEl = document.getElementById("abs-dismissed-count");
         const topbarInput = document.getElementById("topbar-search-input");
         const table = document.getElementById("abs-import-table");
         const controls = document.getElementById("abs-import-controls");
+        const chipIsland = document.getElementById("abs-series-chip-island");
+        const maxSelect = document.getElementById("abs-max-missing-select");
         if (!toggle || !table) return;
+
+        try {
+          const savedSub = localStorage.getItem("abs-import-hide-subscribed");
+          if (savedSub !== null) toggle.checked = savedSub === "1";
+          if (hidePerfectToggle) {
+            const savedPerf = localStorage.getItem("abs-import-hide-perfect");
+            if (savedPerf !== null) hidePerfectToggle.checked = savedPerf === "1";
+          }
+        } catch (e) {}
+
+        let absMissing12 = false;
+        let absMissingFirst = false;
+        let absMaxMissing = 2;
+
+        function syncAbsMaxOptions(rows) {
+          if (!maxSelect) return;
+          const hide = toggle.checked;
+          const hidePerfect = Boolean(hidePerfectToggle && hidePerfectToggle.checked);
+          const showDismissed = Boolean(showDismissedToggle && showDismissedToggle.checked);
+          const q = topbarInput ? topbarInput.value.trim().toLowerCase() : "";
+          const neededSet = new Set();
+          rows.forEach((tr) => {
+            const sub = tr.getAttribute("data-subscribed") === "true";
+            const perfect = tr.getAttribute("data-perfect-match") === "true";
+            const dismissed = tr.getAttribute("data-dismissed") === "true";
+            const text = tr.getAttribute("data-search-text") || tr.getAttribute("data-series-name") || "";
+            if (showDismissed) {
+              if (!dismissed || (q && !text.includes(q))) return;
+            } else {
+              if (dismissed || (hide && sub) || (hidePerfect && perfect) || (q && !text.includes(q))) return;
+            }
+            const hasOwned = tr.getAttribute("data-series-has-owned") === "true";
+            const isMissingFirst = tr.getAttribute("data-series-missing-first") === "true";
+            const needed = parseInt(tr.getAttribute("data-series-needed-count") || "0", 10);
+            if (hasOwned && needed >= 1 && (!absMissingFirst || isMissingFirst)) {
+              neededSet.add(needed);
+            }
+          });
+          const sorted = Array.from(neededSet).sort((a, b) => a - b);
+          if (!sorted.length) sorted.push(absMaxMissing || 2);
+          if (absMaxMissing < sorted[0]) absMaxMissing = sorted[0];
+          const effective = sorted.filter((n) => n <= absMaxMissing).pop() ?? sorted[0];
+          maxSelect.innerHTML = sorted
+            .map((n) => `<option value="${n}"${n === effective ? " selected" : ""}>${n}</option>`)
+            .join("");
+          return effective;
+        }
+
         function apply() {
           const hide = toggle.checked;
+          const hidePerfect = Boolean(hidePerfectToggle && hidePerfectToggle.checked);
+          const showDismissed = Boolean(showDismissedToggle && showDismissedToggle.checked);
           const q = topbarInput ? topbarInput.value.trim().toLowerCase() : "";
-          table.querySelectorAll("tbody tr").forEach((tr) => {
+          const rows = Array.from(table.querySelectorAll("tbody tr"));
+          const effectiveMax = syncAbsMaxOptions(rows) || absMaxMissing;
+          let count12 = 0;
+          let countFirst = 0;
+
+          rows.forEach((tr) => {
             const sub = tr.getAttribute("data-subscribed") === "true";
+            const perfect = tr.getAttribute("data-perfect-match") === "true";
+            const dismissed = tr.getAttribute("data-dismissed") === "true";
             const text = tr.getAttribute("data-search-text") || tr.getAttribute("data-series-name") || "";
-            const matchesText = !q || text.includes(q);
-            tr.style.display = ((hide && sub) || !matchesText) ? "none" : "";
+            const baseVisible = showDismissed
+              ? (dismissed && !(q && !text.includes(q)))
+              : !(dismissed || (hide && sub) || (hidePerfect && perfect) || (q && !text.includes(q)));
+
+            const hasOwned = tr.getAttribute("data-series-has-owned") === "true";
+            const needed = parseInt(tr.getAttribute("data-series-needed-count") || "0", 10);
+            const is12 = hasOwned && needed >= 1 && needed <= effectiveMax;
+            const isFirst = tr.getAttribute("data-series-missing-first") === "true";
+            const isOnlyFirst = tr.getAttribute("data-series-missing-only-first") === "true";
+
+            if (baseVisible) {
+              if (absMissingFirst ? (isFirst && is12) : is12) count12++;
+              if (absMissing12 ? (isFirst && is12) : isOnlyFirst) countFirst++;
+            }
+
+            let seriesOk = true;
+            if (absMissingFirst && absMissing12) {
+              seriesOk = isFirst && is12;
+            } else if (absMissingFirst) {
+              seriesOk = isOnlyFirst;
+            } else if (absMissing12) {
+              seriesOk = is12;
+            }
+
+            tr.style.display = (baseVisible && seriesOk) ? "" : "none";
+          });
+
+          const el12 = document.getElementById("abs-chip-count-missing-1-2");
+          const elFirst = document.getElementById("abs-chip-count-missing-first");
+          if (el12) el12.textContent = count12;
+          if (elFirst) elFirst.textContent = countFirst;
+        }
+
+        if (chipIsland) {
+          chipIsland.querySelectorAll("[data-abs-series-filter]").forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+              if (e.target && e.target.closest("select")) return;
+              const mode = btn.getAttribute("data-abs-series-filter");
+              if (mode === "missing_1_2") {
+                absMissing12 = !absMissing12;
+                btn.classList.toggle("active", absMissing12);
+                btn.setAttribute("aria-pressed", absMissing12 ? "true" : "false");
+              } else if (mode === "missing_first") {
+                absMissingFirst = !absMissingFirst;
+                btn.classList.toggle("active", absMissingFirst);
+                btn.setAttribute("aria-pressed", absMissingFirst ? "true" : "false");
+              }
+              apply();
+            });
           });
         }
-        toggle.addEventListener("change", apply);
+        if (maxSelect) {
+          maxSelect.addEventListener("change", () => {
+            absMaxMissing = parseInt(maxSelect.value || "2", 10);
+            if (!absMissing12 && chipIsland) {
+              const btn12 = chipIsland.querySelector('[data-abs-series-filter="missing_1_2"]');
+              if (btn12) {
+                absMissing12 = true;
+                btn12.classList.add("active");
+                btn12.setAttribute("aria-pressed", "true");
+              }
+            }
+            apply();
+          });
+        }
+
+        toggle.addEventListener("change", () => {
+          try { localStorage.setItem("abs-import-hide-subscribed", toggle.checked ? "1" : "0"); } catch (e) {}
+          apply();
+        });
+        if (hidePerfectToggle) {
+          hidePerfectToggle.addEventListener("change", () => {
+            try { localStorage.setItem("abs-import-hide-perfect", hidePerfectToggle.checked ? "1" : "0"); } catch (e) {}
+            apply();
+          });
+        }
+        if (showDismissedToggle) {
+          showDismissedToggle.addEventListener("change", apply);
+        }
         if (topbarInput) topbarInput.addEventListener("input", apply);
         apply();
+
+        table.querySelectorAll(".abs-dismiss-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tr = btn.closest("tr");
+            const absId = btn.getAttribute("data-abs-series-id");
+            const currentlyDismissed = btn.getAttribute("data-dismissed") === "true";
+            if (!absId) return;
+            const endpoint = currentlyDismissed ? "/import/abs/restore" : "/import/abs/dismiss";
+            btn.disabled = true;
+            try {
+              const resp = await fetch(endpoint, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ abs_series_id: absId }),
+              });
+              const data = await resp.json().catch(() => ({}));
+              if (!resp.ok || !data.ok) {
+                throw new Error(data.error || ("HTTP " + resp.status));
+              }
+              const nowDismissed = Boolean(data.dismissed);
+              btn.setAttribute("data-dismissed", nowDismissed ? "true" : "false");
+              btn.textContent = nowDismissed ? "Restore" : "Dismiss";
+              if (tr) tr.setAttribute("data-dismissed", nowDismissed ? "true" : "false");
+              if (dismissedCountEl && typeof data.dismissed_count === "number") {
+                dismissedCountEl.textContent = String(data.dismissed_count);
+              }
+              apply();
+            } catch (err) {
+              const errEl = tr && tr.querySelector(".abs-row-error");
+              if (errEl) {
+                errEl.textContent = "Failed: " + (err && err.message ? err.message : String(err));
+                errEl.style.display = "block";
+              }
+            } finally {
+              btn.disabled = false;
+            }
+          });
+        });
 
         let activeMergeRow = null;
         let savedChecks = [];
@@ -331,13 +588,23 @@
               }
               const actionItem = btn.closest(".abs-action-item") || actionCell;
               if (actionItem) {
-                if (data.series_id) {
-                  actionItem.innerHTML = `<a class="badge badge-library" href="/series/${data.series_id}" style="text-decoration:none;">✅ Subscribed</a>`;
-                } else {
-                  actionItem.innerHTML = '<span class="badge badge-library">✅ Subscribed</span>';
+                let statusHtml = "";
+                if (typeof data.released_books === "number" && data.released_books > 0) {
+                  if (data.is_complete) {
+                    statusHtml = `<div class="badge badge-library" style="margin-top:0.2rem;" title="All released books are in your ABS library">✅ Perfect (${data.in_library_count}/${data.released_books})</div>`;
+                  } else {
+                    statusHtml = `<div class="meta-muted" style="font-size:0.75rem; margin-top:0.2rem;">${data.in_library_count}/${data.released_books} in library</div>`;
+                  }
                 }
+                const subBadge = data.series_id
+                  ? `<a class="badge badge-library" href="/series/${data.series_id}" style="text-decoration:none;">✅ Subscribed</a>`
+                  : `<span class="badge badge-library">✅ Subscribed</span>`;
+                actionItem.innerHTML = `<div style="display:inline-flex; flex-direction:column; align-items:flex-end; white-space:nowrap;">${subBadge}${statusHtml}</div>`;
               }
               if (tr) {
+                if (data.is_complete) {
+                  tr.setAttribute("data-perfect-match", "true");
+                }
                 const matchItem = tr.querySelector(`.abs-match-item[data-url="${CSS.escape(url)}"]`);
                 if (matchItem) {
                   matchItem.setAttribute("data-subscribed", "true");
@@ -378,6 +645,17 @@
             }
           });
         });
+
+        function revealHashTarget() {
+          if (!window.location.hash || !window.location.hash.startsWith("#abs-series-")) return;
+          const target = document.getElementById(window.location.hash.slice(1));
+          if (!target) return;
+          if (target.style.display === "none") {
+            target.style.display = "";
+          }
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        window.addEventListener("hashchange", revealHashTarget);
       })();
     </script>
   {% endif %}

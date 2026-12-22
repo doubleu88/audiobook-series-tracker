@@ -1,8 +1,10 @@
+from collections import Counter, defaultdict
 import csv
 import datetime
 import io
 import json
 import logging
+import re
 import secrets
 import time
 from urllib.parse import urlparse
@@ -28,10 +30,11 @@ from app.auth import (
 from app.calendar_feed import calendar_feed_response
 from app.db import DATA_DIR, get_session, init_db
 from app.logging_config import configure_logging, is_debug_enabled, set_debug_logging
-from app.models import Book, PushSubscription, Series, SeriesSource, Subscription, User, UserBookStatus
+from app.models import Book, DismissedAbsSeries, PushSubscription, Series, SeriesSource, Subscription, User, UserBookStatus
 from app.prowlarr import ProwlarrClient, ProwlarrError
 from app.push import get_vapid_public_key_b64
 from app.scheduler import (
+    get_cached_abs_asins,
     get_user_scan_progress,
     is_user_scanning,
     mark_user_scanning,
@@ -486,15 +489,17 @@ def disconnect_prowlarr(user: User = Depends(get_current_user)):
 def refresh_library_status(
     request: Request,
     background_tasks: BackgroundTasks,
+    return_to: str = Form(default=""),
     user: User = Depends(get_current_user),
 ):
     started = mark_user_scanning(user.id)
     if started:
         background_tasks.add_task(run_scan_for_user, user.id)
+    fallback = _safe_return_to(return_to) or request.headers.get("referer") or "/account/integrations"
     return _json_or_redirect(
         request,
         {"ok": True, "scanning": True, "started": started},
-        request.headers.get("referer") or "/account/integrations",
+        fallback,
     )
 
 
@@ -874,6 +879,145 @@ def _load_abs_series_details_cache(user_id: int) -> dict[str, dict]:
     return _read_abs_json(DATA_DIR / f"abs_series_details_{user_id}.json", dict, {})
 
 
+_STANDALONE_DRAMATIZED_RE = re.compile(r",\s*dramatized\s+adaptation\s*$", re.IGNORECASE)
+
+
+def _is_non_integer_sequence(seq: str | None) -> bool:
+    if not seq:
+        return False
+    s = str(seq).strip()
+    m = re.match(r"^(\d+)\.(\d+)$", s)
+    if not m:
+        return False
+    return int(m.group(2)) != 0
+
+
+def _normalized_slot_groups(sd: dict) -> list[tuple[str, list[str]]]:
+    slots = sd.get("slots") or {}
+    if not slots:
+        return []
+    groups: dict[str, tuple[str, list[str]]] = {}
+    for seq, slot_asins in slots.items():
+        s = str(seq).strip()
+        if not re.search(r"\bpart\s+\d+", s, re.IGNORECASE):
+            s = _STANDALONE_DRAMATIZED_RE.sub("", s).strip()
+        key = s.lower()
+        if key not in groups:
+            groups[key] = (s, [])
+        existing = groups[key][1]
+        for a in slot_asins or []:
+            au = str(a).upper()
+            if au not in existing:
+                existing.append(au)
+    return list(groups.values())
+
+
+def _compute_slot_breakdown(
+    sd: dict,
+    row_asins: set[str],
+    all_owned: set[str],
+    asin_to_series_info: dict[str, list[dict]] | None = None,
+) -> dict:
+    groups = _normalized_slot_groups(sd)
+    if not groups:
+        return {
+            "slot_count": sd.get("sequence_count"),
+            "matched_slots": None,
+            "elsewhere_slots": 0,
+            "elsewhere_details": [],
+            "extra_editions": 0,
+            "unmatched_slots": [],
+        }
+
+    matched_slots = 0
+    elsewhere_slots = 0
+    elsewhere_details: list[dict] = []
+    extra_editions = 0
+    unmatched_slots: list[dict] = []
+    loc_map = asin_to_series_info or {}
+
+    for label, asins in groups:
+        in_row = [a for a in asins if a in row_asins]
+        if in_row:
+            matched_slots += 1
+            if len(in_row) > 1:
+                extra_editions += len(in_row) - 1
+        else:
+            owned_elsewhere = [a for a in asins if a in all_owned]
+            if owned_elsewhere:
+                elsewhere_slots += 1
+                seen_locs: set[str] = set()
+                locs: list[dict] = []
+                for a in owned_elsewhere:
+                    for info in loc_map.get(a, []):
+                        sid = info.get("abs_series_id") or ""
+                        if sid and sid not in seen_locs:
+                            seen_locs.add(sid)
+                            locs.append(info)
+                elsewhere_details.append(
+                    {"slot": label, "asins": owned_elsewhere, "locations": locs}
+                )
+            else:
+                unmatched_slots.append({"slot": label, "asins": asins})
+
+    return {
+        "slot_count": len(groups),
+        "matched_slots": matched_slots,
+        "elsewhere_slots": elsewhere_slots,
+        "elsewhere_details": elsewhere_details,
+        "extra_editions": extra_editions,
+        "unmatched_slots": unmatched_slots,
+    }
+
+
+def _parse_seq_range(seq: str) -> tuple[float, float | None] | None:
+    s = str(seq).strip()
+    m_range = re.match(r"^(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)$", s)
+    if m_range:
+        return float(m_range.group(1)), float(m_range.group(2))
+    m_single = re.search(r"(\d+(?:\.\d+)?)", s)
+    if m_single:
+        return float(m_single.group(1)), None
+    return None
+
+
+def _compute_match_completion(slots: dict[str, list[str]], owned_asins: set[str]) -> tuple[bool, int, bool, bool]:
+    singles: dict[float, bool] = {}
+    ranges: list[tuple[float, float, bool]] = []
+    for seq, slot_asins in slots.items():
+        parsed = _parse_seq_range(seq)
+        if parsed is None:
+            continue
+        start, end = parsed
+        is_owned = any(a.upper() in owned_asins for a in slot_asins)
+        if end is not None and end > start:
+            ranges.append((start, end, is_owned))
+        else:
+            singles[start] = singles.get(start, False) or is_owned
+
+    # Owning a range bundle (e.g. 1-3) satisfies all single slots in [start, end].
+    for start, end, is_owned in ranges:
+        if is_owned:
+            for p in list(singles.keys()):
+                if start <= p <= end:
+                    singles[p] = True
+            if not any(start <= p <= end for p in singles):
+                singles[start] = True
+        elif not any(start <= p <= end for p in singles):
+            singles.setdefault(start, False)
+
+    if not singles:
+        return False, 0, False, False
+
+    has_owned = any(singles.values())
+    needed_count = sum(1 for owned in singles.values() if not owned)
+    pos_ge_one = [p for p in singles if p >= 1]
+    first_pos = min(pos_ge_one) if pos_ge_one else min(singles)
+    missing_first = has_owned and not singles[first_pos]
+    missing_only_first = missing_first and needed_count == 1
+    return has_owned, needed_count, missing_first, missing_only_first
+
+
 def _build_abs_import_rows(
     subscribed_series_asins: set[str] | dict[str, int],
     subscribed_book_asins: set[str] | dict[str, int],
@@ -882,14 +1026,58 @@ def _build_abs_import_rows(
     subscribed_series_info: dict[int, dict] | None = None,
     series_details: dict[str, dict] | None = None,
     merged_source_map: dict[str, dict] | None = None,
+    owned_asins: set[str] | None = None,
+    dismissed_ids: set[str] | None = None,
 ) -> list[dict]:
     rows = []
     details_map = series_details or {}
     merged_map = merged_source_map or {}
-    for entry in sorted(abs_series_cache, key=lambda e: (e.get("name") or "").lower()):
+    dismissed_set = dismissed_ids or set()
+    base_owned = {a.upper() for a in (owned_asins or set())}
+    sorted_entries = sorted(abs_series_cache, key=lambda e: (e.get("name") or "").lower())
+    entry_asin_sets: list[set[str]] = [
+        {b["asin"].upper() for b in (e.get("books") or []) if b.get("asin")}
+        for e in sorted_entries
+    ]
+    asin_to_entries: dict[str, list[int]] = defaultdict(list)
+    asin_to_series_info: dict[str, list[dict]] = defaultdict(list)
+    for idx, aset in enumerate(entry_asin_sets):
+        einfo = {
+            "abs_series_id": sorted_entries[idx].get("abs_series_id") or "",
+            "name": sorted_entries[idx].get("name") or "(Unnamed series)",
+        }
+        for a in aset:
+            asin_to_entries[a].append(idx)
+            asin_to_series_info[a].append(einfo)
+
+    # First pass: track how strongly each Audible series matches each ABS series
+    audible_to_abs: dict[str, list[tuple[int, str, str, int]]] = defaultdict(list)
+    for idx, entry in enumerate(sorted_entries):
+        bset = entry_asin_sets[idx]
+        seen_s: set[str] = set()
+        for a in bset:
+            for cand in resolved_map.get(a) or []:
+                s_asin = (cand.get("series_asin") or "").strip().upper()
+                if not s_asin or s_asin in seen_s:
+                    continue
+                seen_s.add(s_asin)
+                child_asins = set((details_map.get(s_asin) or {}).get("child_asins") or [])
+                ov_cnt = len(bset & child_asins)
+                if ov_cnt:
+                    audible_to_abs[s_asin].append(
+                        (
+                            idx,
+                            entry.get("abs_series_id") or "",
+                            entry.get("name") or "(Unnamed series)",
+                            ov_cnt,
+                        )
+                    )
+
+    for idx, entry in enumerate(sorted_entries):
         books = entry.get("books") or []
         book_asins = [b["asin"].upper() for b in books if b.get("asin")]
-        book_asin_set = set(book_asins)
+        book_asin_set = entry_asin_sets[idx]
+        row_owned = base_owned | book_asin_set
 
         seen_series: set[str] = set()
         matches: list[dict] = []
@@ -911,6 +1099,7 @@ def _build_abs_import_rows(
                 merged_info = merged_map.get(s_asin) if not is_sub else None
                 sd = details_map.get(s_asin) or {}
                 child_asins = set(sd.get("child_asins") or [])
+                sb = _compute_slot_breakdown(sd, book_asin_set, row_owned, asin_to_series_info)
                 matches.append(
                     {
                         **cand,
@@ -920,8 +1109,13 @@ def _build_abs_import_rows(
                         "subscribed_series_id": sub_id,
                         "merged_into_series_id": merged_info["series_id"] if merged_info else None,
                         "merged_into_asin": merged_info["asin"] if merged_info else None,
-                        "book_count": sd.get("sequence_count"),
+                        "book_count": sb["slot_count"],
                         "overlap_count": len(book_asin_set & child_asins) if child_asins else None,
+                        "matched_slots": sb["matched_slots"],
+                        "elsewhere_slots": sb["elsewhere_slots"],
+                        "elsewhere_details": sb["elsewhere_details"],
+                        "extra_editions": sb["extra_editions"],
+                        "unmatched_slots": sb["unmatched_slots"],
                     }
                 )
 
@@ -934,6 +1128,7 @@ def _build_abs_import_rows(
                         s_asin = info["series_asin"].upper()
                         sd = details_map.get(s_asin) or {}
                         child_asins = set(sd.get("child_asins") or [])
+                        sb = _compute_slot_breakdown(sd, book_asin_set, row_owned, asin_to_series_info)
                         matches.append(
                             {
                                 **info,
@@ -941,8 +1136,13 @@ def _build_abs_import_rows(
                                 "subscribed_series_id": sub_id,
                                 "merged_into_series_id": None,
                                 "merged_into_asin": None,
-                                "book_count": sd.get("sequence_count"),
+                                "book_count": sb["slot_count"],
                                 "overlap_count": len(book_asin_set & child_asins) if child_asins else None,
+                                "matched_slots": sb["matched_slots"],
+                                "elsewhere_slots": sb["elsewhere_slots"],
+                                "elsewhere_details": sb["elsewhere_details"],
+                                "extra_editions": sb["extra_editions"],
+                                "unmatched_slots": sb["unmatched_slots"],
                             }
                         )
                     break
@@ -973,18 +1173,166 @@ def _build_abs_import_rows(
         else:
             already_subscribed = any(a in subscribed_book_asins for a in book_asins)
 
+        series_has_owned = False
+        series_needed_count = 0
+        series_missing_first = False
+        series_missing_only_first = False
+        cand_for_completion = [
+            m for m in matches if not m["subscribed"] and not m.get("merged_into_series_id")
+        ] or matches
+        comp_stats = []
+        for m in cand_for_completion:
+            sd = details_map.get(m["series_asin"]) or {}
+            slots = sd.get("slots") or {}
+            if slots:
+                ho, nc, mf, mof = _compute_match_completion(slots, row_owned)
+                if ho:
+                    comp_stats.append((ho, nc, mf, mof))
+        if comp_stats:
+            series_has_owned = True
+            best = min(comp_stats, key=lambda t: (t[1], not t[2]))
+            series_needed_count = best[1]
+            series_missing_first = any(t[2] for t in comp_stats)
+            series_missing_only_first = any(t[3] for t in comp_stats)
+
+        total_book_count = entry.get("total_book_count", len(books))
+        missing_asin_count = max(0, total_book_count - len(book_asins))
+        matched_asins: set[str] = set()
+        for m in matches:
+            sd = details_map.get(m["series_asin"]) or {}
+            matched_asins.update(book_asin_set & set(sd.get("child_asins") or []))
+        unmatched_asin_set = (book_asin_set - matched_asins) if matches else set()
+        unmatched_books = []
+        optional_unmatched_books = []
+        if unmatched_asin_set:
+            seen_unmatched: set[str] = set()
+            for b in books:
+                raw_a = b.get("asin")
+                if not raw_a:
+                    continue
+                a_up = raw_a.upper()
+                if a_up in unmatched_asin_set and a_up not in seen_unmatched:
+                    seen_unmatched.add(a_up)
+                    seq = b.get("sequence")
+                    ub = {"asin": a_up, "title": b.get("title") or a_up, "sequence": seq}
+                    if _is_non_integer_sequence(seq):
+                        optional_unmatched_books.append(ub)
+                    else:
+                        unmatched_books.append(ub)
+        unmatched_asin_count = len(unmatched_books)
+
+        overlap_counts: Counter[int] = Counter()
+        for a in book_asin_set:
+            for other_idx in asin_to_entries[a]:
+                if other_idx != idx:
+                    overlap_counts[other_idx] += 1
+
+        dup_series: list[dict] = []
+        sub_series: list[dict] = []
+        sub_covered_asins: set[str] = set()
+        parent_series: list[dict] = []
+        see_also_series: list[dict] = []
+
+        self_len = len(book_asin_set)
+        for other_idx, cnt in overlap_counts.most_common():
+            other_set = entry_asin_sets[other_idx]
+            other_len = len(other_set)
+            if not self_len or not other_len:
+                continue
+            item = {
+                "abs_series_id": sorted_entries[other_idx].get("abs_series_id") or "",
+                "name": sorted_entries[other_idx].get("name") or "(Unnamed series)",
+                "overlap_count": cnt,
+                "other_count": other_len,
+            }
+            cont_self_in_other = cnt / self_len
+            cont_other_in_self = cnt / other_len
+            jacc = cnt / (self_len + other_len - cnt)
+
+            if jacc >= 0.7 and (cont_self_in_other >= 0.8 or cont_other_in_self >= 0.8):
+                dup_series.append(item)
+            elif cont_other_in_self >= 0.8 and other_len < self_len:
+                sub_series.append(item)
+                sub_covered_asins.update(book_asin_set & other_set)
+            elif cont_self_in_other >= 0.8 and self_len < other_len:
+                parent_series.append(item)
+            elif cnt >= 2 or cnt / min(self_len, other_len) >= 0.5:
+                see_also_series.append(item)
+
+        related_ids = {
+            x["abs_series_id"]
+            for x in (dup_series + sub_series + parent_series)
+            if x.get("abs_series_id")
+        }
+        if len(matches) >= 2:
+            for m in matches:
+                if m.get("overlap_count") != 1:
+                    continue
+                s_asin = m["series_asin"]
+                sd = details_map.get(s_asin) or {}
+                child_asins = set(sd.get("child_asins") or [])
+                stray_asins = sorted(book_asin_set & child_asins)
+                better = [
+                    x
+                    for x in audible_to_abs.get(s_asin, [])
+                    if x[0] != idx and x[3] > 1 and x[1] not in related_ids
+                ]
+                if better:
+                    best = max(better, key=lambda x: x[3])
+                    m["likely_misassigned"] = {
+                        "abs_series_id": best[1],
+                        "abs_name": best[2],
+                        "overlap_count": best[3],
+                        "sample_asin": stray_asins[0] if stray_asins else "",
+                    }
+
+        has_misassigned = any(bool(m.get("likely_misassigned")) for m in matches)
+        all_matches_complete = bool(matches) and all(
+            m.get("book_count") is not None
+            and m.get("matched_slots") == m.get("book_count")
+            and not m.get("elsewhere_slots")
+            and not m.get("unmatched_slots")
+            for m in matches
+        )
+        is_perfect_match = (
+            missing_asin_count == 0
+            and unmatched_asin_count == 0
+            and all_matches_complete
+            and not has_misassigned
+            and not dup_series
+        )
+
+        abs_sid = entry.get("abs_series_id") or ""
         rows.append(
             {
-                "abs_series_id": entry.get("abs_series_id") or "",
+                "abs_series_id": abs_sid,
+                "dismissed": bool(abs_sid and abs_sid in dismissed_set),
                 "abs_name": entry.get("name") or "(Unnamed series)",
-                "total_book_count": entry.get("total_book_count", len(books)),
+                "total_book_count": total_book_count,
                 "asin_count": len(book_asins),
+                "missing_asin_count": missing_asin_count,
+                "missing_asin_books": entry.get("missing_asin_books") or [],
+                "unmatched_asin_count": unmatched_asin_count,
+                "unmatched_books": unmatched_books,
+                "optional_unmatched_books": optional_unmatched_books,
+                "is_perfect_match": is_perfect_match,
+                "dup_abs_series": dup_series[:4],
+                "sub_abs_series": sub_series[:4],
+                "sub_abs_series_total": len(sub_series),
+                "sub_abs_series_extra": max(0, len(sub_series) - 4),
+                "sub_covered_count": len(sub_covered_asins),
+                "parent_abs_series": parent_series[:4],
+                "overlapping_abs_series": see_also_series[:4],
                 "cover": cover,
                 "match": primary_match,
                 "matches": matches,
                 "subscribed_targets": subscribed_targets,
                 "already_subscribed": already_subscribed,
                 "subscribed_series_id": subscribed_series_id,
+                "series_has_owned": series_has_owned,
+                "series_needed_count": series_needed_count,
+                "series_missing_first": series_missing_first,
+                "series_missing_only_first": series_missing_only_first,
             }
         )
     return rows
@@ -1038,16 +1386,22 @@ def _get_user_abs_import_rows(
 
     resolved_file = DATA_DIR / f"abs_series_resolved_{user.id}.json"
     details_file = DATA_DIR / f"abs_series_details_{user.id}.json"
-    if allow_resolve and (refresh or not resolved_file.exists() or not details_file.exists()):
+    resolved_map = _load_abs_resolved_cache(user.id) if not refresh else {}
+    series_details = _load_abs_series_details_cache(user.id) if not refresh else {}
+    needs_slots_backfill = any("slots" not in v for v in series_details.values())
+    if allow_resolve and (refresh or not resolved_file.exists() or not details_file.exists() or needs_slots_backfill):
         resolved_map, series_details = resolve_and_cache_abs_series(
             user.id,
             abs_series_cache,
             refresh=bool(refresh),
         )
-    else:
-        resolved_map = _load_abs_resolved_cache(user.id)
-        series_details = _load_abs_series_details_cache(user.id)
 
+    dismissed_ids = {
+        r.abs_series_id
+        for r in session.query(DismissedAbsSeries)
+        .filter_by(user_id=user.id)
+        .all()
+    }
     rows = _build_abs_import_rows(
         subscribed_series_asins,
         subscribed_book_asins,
@@ -1056,6 +1410,8 @@ def _get_user_abs_import_rows(
         subscribed_series_info=subscribed_series_info,
         series_details=series_details,
         merged_source_map=merged_source_map,
+        owned_asins=get_cached_abs_asins(user.id),
+        dismissed_ids=dismissed_ids,
     )
     return abs_connected, True, rows
 
@@ -1065,6 +1421,7 @@ def import_from_abs(
     request: Request,
     refresh: int = 0,
     q: str = "",
+    return_to: str | None = None,
     user: User = Depends(get_current_user),
 ):
     session = get_session()
@@ -1075,10 +1432,17 @@ def import_from_abs(
             refresh=bool(refresh),
             allow_resolve=True,
         )
+        last_scanned_at = (
+            session.query(func.max(UserBookStatus.checked_at))
+            .filter(UserBookStatus.user_id == user.id)
+            .scalar()
+        )
     finally:
         session.close()
 
-    unsubscribed_count = sum(1 for r in rows if not r["already_subscribed"])
+    unsubscribed_count = sum(1 for r in rows if not r["already_subscribed"] and not r["dismissed"])
+    dismissed_count = sum(1 for r in rows if r["dismissed"])
+    safe_return_to = _safe_return_to(return_to, default="/")
     return templates.TemplateResponse(
         "import_abs.html",
         {
@@ -1089,12 +1453,59 @@ def import_from_abs(
             "rows": rows,
             "q": q,
             "unsubscribed_count": unsubscribed_count,
+            "dismissed_count": dismissed_count,
+            "return_to": safe_return_to,
+            "abs_scanning": is_user_scanning(user.id),
+            "abs_scan_progress": get_user_scan_progress(user.id),
+            "last_scanned_at": last_scanned_at,
         },
     )
 
 
 class _AbsSubscribePayload(BaseModel):
     url: str
+
+
+class _AbsDismissPayload(BaseModel):
+    abs_series_id: str
+
+
+@app.post("/import/abs/dismiss")
+def import_abs_dismiss(
+    payload: _AbsDismissPayload,
+    user: User = Depends(get_current_user),
+):
+    sid = (payload.abs_series_id or "").strip()
+    if not sid:
+        return JSONResponse({"ok": False, "error": "Missing abs_series_id"}, status_code=400)
+    session = get_session()
+    try:
+        existing = session.query(DismissedAbsSeries).filter_by(user_id=user.id, abs_series_id=sid).first()
+        if existing is None:
+            session.add(DismissedAbsSeries(user_id=user.id, abs_series_id=sid))
+            session.commit()
+        count = session.query(DismissedAbsSeries).filter_by(user_id=user.id).count()
+        return JSONResponse({"ok": True, "dismissed": True, "dismissed_count": count})
+    finally:
+        session.close()
+
+
+@app.post("/import/abs/restore")
+def import_abs_restore(
+    payload: _AbsDismissPayload,
+    user: User = Depends(get_current_user),
+):
+    sid = (payload.abs_series_id or "").strip()
+    if not sid:
+        return JSONResponse({"ok": False, "error": "Missing abs_series_id"}, status_code=400)
+    session = get_session()
+    try:
+        session.query(DismissedAbsSeries).filter_by(user_id=user.id, abs_series_id=sid).delete()
+        session.commit()
+        count = session.query(DismissedAbsSeries).filter_by(user_id=user.id).count()
+        return JSONResponse({"ok": True, "dismissed": False, "dismissed_count": count})
+    finally:
+        session.close()
 
 
 @app.post("/import/abs/subscribe")
@@ -1108,12 +1519,44 @@ def import_abs_subscribe(
         series_id = _subscribe_to_url(session, user, payload.url)
         series = session.get(Series, series_id)
         _set_impacted_series(request, series_id)
+
+        total_books = 0
+        released_books = 0
+        in_library_count = 0
+        if series:
+            session.expire_all()
+            books = session.query(Book).filter_by(series_id=series_id).all()
+            today = datetime.date.today()
+            statuses = (
+                {
+                    row.book_id: bool(row.in_library)
+                    for row in session.query(UserBookStatus)
+                    .filter(UserBookStatus.user_id == user.id)
+                    .filter(UserBookStatus.book_id.in_([b.id for b in books]))
+                    .all()
+                }
+                if books
+                else {}
+            )
+            total_books = len(books)
+            for b in books:
+                is_released = b.release_date is None or b.release_date <= today
+                if is_released:
+                    released_books += 1
+                    if statuses.get(b.id):
+                        in_library_count += 1
+        is_complete = released_books > 0 and in_library_count >= released_books
+
         return JSONResponse(
             {
                 "ok": True,
                 "series_id": series_id,
                 "series_asin": series.asin if series else None,
                 "series_name": series.name if series else None,
+                "total_books": total_books,
+                "released_books": released_books,
+                "in_library_count": in_library_count,
+                "is_complete": is_complete,
             }
         )
     except SeriesPageError as exc:

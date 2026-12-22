@@ -37,7 +37,12 @@
         <tbody>
           {% for row in abs_matches[:10] %}
           <tr>
-            <td class="series-name-cell">{{ row.abs_name }} <span class="meta-muted" style="font-size:0.8em;">({{ row.total_book_count }} in ABS)</span></td>
+            <td class="series-name-cell">
+              {{ row.abs_name }} <span class="meta-muted" style="font-size:0.8em;">({{ row.total_book_count }} in ABS)</span>
+              {% if row.dismissed %}
+                <a class="badge badge-unknown" href="/import/abs#abs-series-{{ row.abs_series_id }}" style="margin-left:0.35rem; text-decoration:none; font-size:0.72rem;" title="Dismissed on the ABS triage page — click to view/restore">Dismissed</a>
+              {% endif %}
+            </td>
             <td>
               {% if row.matches %}
                 {% for m in row.matches %}
