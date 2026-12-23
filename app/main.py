@@ -927,6 +927,7 @@ def _compute_slot_breakdown(
             "elsewhere_details": [],
             "extra_editions": 0,
             "unmatched_slots": [],
+            "optional_unmatched_slots": [],
         }
 
     matched_slots = 0
@@ -934,6 +935,7 @@ def _compute_slot_breakdown(
     elsewhere_details: list[dict] = []
     extra_editions = 0
     unmatched_slots: list[dict] = []
+    optional_unmatched_slots: list[dict] = []
     loc_map = asin_to_series_info or {}
 
     for label, asins in groups:
@@ -957,16 +959,19 @@ def _compute_slot_breakdown(
                 elsewhere_details.append(
                     {"slot": label, "asins": owned_elsewhere, "locations": locs}
                 )
+            elif _is_non_integer_sequence(label):
+                optional_unmatched_slots.append({"slot": label, "asins": asins})
             else:
                 unmatched_slots.append({"slot": label, "asins": asins})
 
     return {
-        "slot_count": len(groups),
+        "slot_count": len(groups) - len(optional_unmatched_slots),
         "matched_slots": matched_slots,
         "elsewhere_slots": elsewhere_slots,
         "elsewhere_details": elsewhere_details,
         "extra_editions": extra_editions,
         "unmatched_slots": unmatched_slots,
+        "optional_unmatched_slots": optional_unmatched_slots,
     }
 
 
@@ -1116,6 +1121,7 @@ def _build_abs_import_rows(
                         "elsewhere_details": sb["elsewhere_details"],
                         "extra_editions": sb["extra_editions"],
                         "unmatched_slots": sb["unmatched_slots"],
+                        "optional_unmatched_slots": sb["optional_unmatched_slots"],
                     }
                 )
 
