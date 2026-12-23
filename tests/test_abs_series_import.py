@@ -684,3 +684,72 @@ def test_build_abs_import_rows_relationships_novellas_misassigned_and_dismissed(
     z0_match_under_z1 = next(m for m in by_id["z1"]["matches"] if m["series_asin"] == "SZ0")
     assert z0_match_under_z1["likely_misassigned"]["abs_series_id"] == "z0"
     assert z0_match_under_z1["likely_misassigned"]["overlap_count"] == 2
+
+
+def test_multi_match_does_not_mix_needed_count_and_missing_first():
+    rows = _build_abs_import_rows(
+        subscribed_series_asins={},
+        subscribed_book_asins={},
+        abs_series_cache=[
+            {
+                "abs_series_id": "bc",
+                "name": "Blandings Castle",
+                "total_book_count": 2,
+                "books": [{"asin": "UF1"}, {"asin": "BC2"}],
+            }
+        ],
+        resolved_map={
+            "UF1": [{"series_asin": "SUF", "series_title": "Uncle Fred", "series_url": "u1", "cover_image": None}],
+            "BC2": [{"series_asin": "SBC", "series_title": "Blandings Castle", "series_url": "u2", "cover_image": None}],
+        },
+        series_details={
+            "SUF": {"child_asins": ["UF1", "UF2"], "slots": {"1": ["UF1"], "2": ["UF2"]}, "sequence_count": 2},
+            "SBC": {"child_asins": ["BC1", "BC2", "BC3", "BC4"], "slots": {"1": ["BC1"], "2": ["BC2"], "3": ["BC3"], "4": ["BC4"]}, "sequence_count": 4},
+        },
+    )
+    row = rows[0]
+    assert row["series_needed_count"] == 1
+    assert row["series_missing_first"] is False
+    assert row["series_missing_only_first"] is False
+
+
+def test_compute_slot_breakdown_skips_unowned_redundant_range_bundles():
+    from app.main import _compute_slot_breakdown
+
+    # Mirrors Dark Dungeon Realm (B09BMZJSJN): 0.5 owned in row, 2 owned elsewhere, 1 missing, 1-2 unowned bundle.
+    sd = {
+        "slots": {
+            "0.5": ["B0P"],
+            "1": ["B01"],
+            "2": ["B02"],
+            "1-2": ["B0BUNDLE"],
+        },
+        "sequence_count": 4,
+    }
+    sb = _compute_slot_breakdown(sd, row_asins={"B0P"}, all_owned={"B0P", "B02"})
+    assert sb["slot_count"] == 3
+    assert sb["matched_slots"] == 1
+    assert sb["elsewhere_slots"] == 1
+    assert sb["unmatched_slots"] == [{"slot": "1", "asins": ["B01"]}]
+    assert sb["optional_unmatched_slots"] == []
+
+    # Unowned bundle covering positions with NO individual single slots is still shown as missing.
+    sd_standalone_bundle = {
+        "slots": {"1": ["B01"], "2-3": ["B0B23"]},
+        "sequence_count": 2,
+    }
+    sb2 = _compute_slot_breakdown(sd_standalone_bundle, row_asins={"B01"}, all_owned={"B01"})
+    assert sb2["slot_count"] == 2
+    assert sb2["matched_slots"] == 1
+    assert sb2["unmatched_slots"] == [{"slot": "2-3", "asins": ["B0B23"]}]
+
+    # Owned omnibus bundle covering single slots satisfies those slots (they are not reported missing).
+    sd_owned_bundle = {
+        "slots": {"1": ["B01"], "2": ["B02"], "3": ["B03"], "1-2": ["B0B12"]},
+        "sequence_count": 4,
+    }
+    sb3 = _compute_slot_breakdown(sd_owned_bundle, row_asins={"B0B12"}, all_owned={"B0B12"})
+    assert sb3["slot_count"] == 2
+    assert sb3["matched_slots"] == 1
+    assert sb3["elsewhere_slots"] == 0
+    assert sb3["unmatched_slots"] == [{"slot": "3", "asins": ["B03"]}]

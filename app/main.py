@@ -930,6 +930,19 @@ def _compute_slot_breakdown(
             "optional_unmatched_slots": [],
         }
 
+    single_positions: list[float] = []
+    owned_ranges: list[tuple[float, float]] = []
+    parsed_labels: list[tuple[float, float | None] | None] = []
+    for label, asins in groups:
+        parsed = _parse_seq_range(label)
+        parsed_labels.append(parsed)
+        if parsed is not None:
+            start, end = parsed
+            if end is None or end <= start:
+                single_positions.append(start)
+            elif any(a in all_owned for a in asins):
+                owned_ranges.append((start, end))
+
     matched_slots = 0
     elsewhere_slots = 0
     elsewhere_details: list[dict] = []
@@ -938,7 +951,7 @@ def _compute_slot_breakdown(
     optional_unmatched_slots: list[dict] = []
     loc_map = asin_to_series_info or {}
 
-    for label, asins in groups:
+    for (label, asins), parsed in zip(groups, parsed_labels):
         in_row = [a for a in asins if a in row_asins]
         if in_row:
             matched_slots += 1
@@ -959,13 +972,29 @@ def _compute_slot_breakdown(
                 elsewhere_details.append(
                     {"slot": label, "asins": owned_elsewhere, "locations": locs}
                 )
+            elif (
+                parsed is not None
+                and parsed[1] is not None
+                and parsed[1] > parsed[0]
+                and any(parsed[0] <= p <= parsed[1] for p in single_positions)
+            ):
+                # Unowned range bundle whose positions are already tracked as single slots.
+                continue
+            elif (
+                parsed is not None
+                and (parsed[1] is None or parsed[1] <= parsed[0])
+                and any(start <= parsed[0] <= end for start, end in owned_ranges)
+            ):
+                # Single slot already satisfied by an owned range bundle/omnibus.
+                continue
             elif _is_non_integer_sequence(label):
                 optional_unmatched_slots.append({"slot": label, "asins": asins})
             else:
                 unmatched_slots.append({"slot": label, "asins": asins})
 
+    total_slots = matched_slots + elsewhere_slots + len(unmatched_slots)
     return {
-        "slot_count": len(groups) - len(optional_unmatched_slots),
+        "slot_count": total_slots,
         "matched_slots": matched_slots,
         "elsewhere_slots": elsewhere_slots,
         "elsewhere_details": elsewhere_details,
@@ -1198,7 +1227,7 @@ def _build_abs_import_rows(
             series_has_owned = True
             best = min(comp_stats, key=lambda t: (t[1], not t[2]))
             series_needed_count = best[1]
-            series_missing_first = any(t[2] for t in comp_stats)
+            series_missing_first = best[2]
             series_missing_only_first = any(t[3] for t in comp_stats)
 
         total_book_count = entry.get("total_book_count", len(books))
