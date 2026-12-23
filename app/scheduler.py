@@ -12,7 +12,15 @@ from app.calendar_feed import event_content_changed, mark_calendar_revision
 from app.db import DATA_DIR, get_session
 from app.models import Book, BookEdition, PushSubscription, Series, Subscription, User, UserBookStatus
 from app.push import send_push
-from app.scraper import ScrapedEdition, ScrapedSeries, SeriesPageError, fetch_series, _norm_title_for_group
+from app.scraper import (
+    ScrapedEdition,
+    ScrapedSeries,
+    SeriesPageError,
+    _norm_title_for_group,
+    fetch_merged_series,
+    fetch_series,
+    resolve_abs_series_batch,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
@@ -393,7 +401,12 @@ def refresh_series(series_id: int) -> None:
             if attempt > 0:
                 time.sleep(3.0)
             try:
-                scraped = fetch_series(series.url)
+                extra_asins = [src.asin for src in series.sources if not src.is_primary]
+                scraped = (
+                    fetch_merged_series(series.url, extra_asins)
+                    if extra_asins
+                    else fetch_series(series.url)
+                )
                 break
             except SeriesPageError as exc:
                 last_exc = exc
@@ -530,7 +543,8 @@ def run_scan_for_user(user_id: int) -> None:
 
         t0 = time.time()
         try:
-            asins = ABSClient(user.abs_base_url, user.abs_api_key).list_asins_in_library(
+            client = ABSClient(user.abs_base_url, user.abs_api_key)
+            asins = client.list_asins_in_library(
                 user.abs_library_id, progress_cb=on_fetch_progress
             )
         except ABSError as exc:
@@ -550,6 +564,30 @@ def run_scan_for_user(user_id: int) -> None:
             cache_file.write_text(json.dumps(list(asins)))
         except Exception:
             logger.exception("Failed to write ABS ASIN cache for user %s", user_id)
+
+        try:
+            with _scan_lock:
+                _scan_progress[user_id] = {
+                    "scanning": True,
+                    "phase": "fetching",
+                    "percent": 91,
+                    "message": "Caching Audiobookshelf series metadata...",
+                    "error": None,
+                }
+            abs_series = client.list_series_in_library(user.abs_library_id)
+            series_cache_file = DATA_DIR / f"abs_series_{user_id}.json"
+            series_cache_file.write_text(json.dumps(abs_series))
+            with _scan_lock:
+                _scan_progress[user_id] = {
+                    "scanning": True,
+                    "phase": "fetching",
+                    "percent": 91,
+                    "message": "Resolving Audible series metadata...",
+                    "error": None,
+                }
+            resolve_and_cache_abs_series(user_id, abs_series, refresh=False)
+        except Exception as exc:
+            logger.warning("Failed to cache ABS series list for user %s: %s", user.username, exc)
 
         logger.info(
             "Audiobookshelf scan for user '%s': fetched %d ASINs in %.1fs. Reconciling with subscribed books...",
@@ -676,6 +714,40 @@ def check_availability_for_user(user_id: int) -> None:
     run_scan_for_user(user_id)
 
 
+def _read_json_dict(path) -> dict:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            logger.warning("Failed to read JSON cache %s", path)
+    return {}
+
+
+def resolve_and_cache_abs_series(
+    user_id: int,
+    abs_series: list[dict],
+    refresh: bool = False,
+) -> tuple[dict[str, list[dict]], dict[str, dict]]:
+    resolved_file = DATA_DIR / f"abs_series_resolved_{user_id}.json"
+    details_file = DATA_DIR / f"abs_series_details_{user_id}.json"
+    resolved_map = {} if refresh else _read_json_dict(resolved_file)
+    series_details = {} if refresh else _read_json_dict(details_file)
+
+    resolved_map, series_details = resolve_abs_series_batch(
+        abs_series,
+        resolved_map=resolved_map,
+        series_details=series_details,
+    )
+    try:
+        resolved_file.write_text(json.dumps(resolved_map))
+        details_file.write_text(json.dumps(series_details))
+    except Exception:
+        logger.warning("Failed to write ABS resolved series caches for user %s", user_id)
+    return resolved_map, series_details
+
+
 def get_cached_abs_asins(user_id: int) -> set[str] | None:
     cache_file = DATA_DIR / f"abs_asins_{user_id}.json"
     if cache_file.exists():
@@ -691,7 +763,8 @@ def reconcile_series_with_cached_asins(session, user_id: int, series: Series) ->
     if not cached:
         return 0
     now = datetime.datetime.utcnow()
-    book_ids = [b.id for b in series.books]
+    books = session.query(Book).filter_by(series_id=series.id).all()
+    book_ids = [b.id for b in books]
     if not book_ids:
         return 0
 
@@ -706,7 +779,7 @@ def reconcile_series_with_cached_asins(session, user_id: int, series: Series) ->
     }
 
     matching_updates: list[tuple[Book, bool, str | None]] = []
-    for b in series.books:
+    for b in books:
         slot_asins = {b.asin.upper()} if b.asin else set()
         for ed in b.editions:
             if ed.asin:
@@ -726,7 +799,7 @@ def reconcile_series_with_cached_asins(session, user_id: int, series: Series) ->
         matched = slot_asins.intersection(cached)
         if matched:
             matching_updates.append((b, True, next(iter(matched))))
-        elif has_mismatch:
+        elif has_mismatch or st is None or st.checked_at is None:
             matching_updates.append((b, False, None))
 
     if not matching_updates:

@@ -155,6 +155,15 @@
       transition: border-color 0.15s ease, color 0.15s ease;
     }
     .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .icon-btn.icon-btn-muted {
+      border-style: dashed;
+      opacity: 0.55;
+      filter: grayscale(1);
+    }
+    .icon-btn.icon-btn-muted:hover {
+      opacity: 0.9;
+      filter: none;
+    }
     .icon-btn.avatar-btn {
       background: var(--accent-soft);
       color: var(--accent-strong);
@@ -583,6 +592,37 @@
     }
     .btn:hover { background: var(--accent-strong); text-decoration: none; transform: translateY(-1px); }
     .btn.btn-sm { padding: 0.3rem 0.6rem; font-size: 0.72rem; }
+    .btn.btn-outline {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--accent);
+    }
+    .btn.btn-outline:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent-strong);
+      color: var(--accent-strong);
+    }
+    .btn.btn-outline:disabled {
+      opacity: 0.7;
+      cursor: not-allowed;
+      transform: none;
+    }
+    .abs-inline-scan-btn {
+      display: inline-grid;
+      align-items: center;
+      justify-items: center;
+    }
+    .abs-inline-scan-btn > .scan-label-idle,
+    .abs-inline-scan-btn > .scan-label-active {
+      grid-area: 1 / 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      white-space: nowrap;
+    }
+    .abs-inline-scan-btn > .scan-label-active { visibility: hidden; }
+    .abs-inline-scan-btn.is-scanning > .scan-label-idle { visibility: hidden; }
+    .abs-inline-scan-btn.is-scanning > .scan-label-active { visibility: visible; }
     :root[data-theme="light"] .btn { color: #ffffff; }
     @media (prefers-color-scheme: light) { .btn { color: #ffffff; } }
     :root[data-theme="dark"] .btn { color: #0b0d10; }
@@ -620,6 +660,18 @@
     <div class="topbar-actions">
       <a class="icon-btn" href="/search" aria-label="Add series" title="Add series">＋</a>
       <a class="icon-btn" href="/watchlist" aria-label="Watchlist" title="Watchlist">📋</a>
+      {% set abs_sync_ready = user.abs_base_url and user.abs_library_id %}
+      {% if request and request.url.path != '/import/abs' %}
+        {% set abs_current_loc = request.url.path ~ ('?' ~ request.url.query if request.url.query else '') %}
+        {% set abs_href = '/import/abs?return_to=' ~ (abs_current_loc | urlencode) %}
+      {% else %}
+        {% set abs_href = '/import/abs' %}
+      {% endif %}
+      <a class="icon-btn{% if not abs_sync_ready %} icon-btn-muted{% endif %}"
+         id="topbar-abs-series-btn"
+         href="{{ abs_href }}"
+         aria-label="Audiobookshelf series"
+         title="{{ 'Audiobookshelf series' if abs_sync_ready else 'Audiobookshelf series (ABS sync not configured)' }}">📚</a>
 
       <div class="menu">
         <button type="button" class="icon-btn" id="settings-menu-btn" aria-label="Settings" title="Settings">⚙️</button>

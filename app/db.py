@@ -113,6 +113,25 @@ def _migrate(conn) -> None:
                 "SELECT id, asin, title, 1, CURRENT_TIMESTAMP FROM books WHERE asin IS NOT NULL"
             ))
 
+    if "books" in inspect(conn).get_table_names() and "series_id" in book_columns:
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_books_series_id ON books (series_id)"))
+
+    if "series_sources" in inspect(conn).get_table_names():
+        ss_columns = {col["name"] for col in inspect(conn).get_columns("series_sources")}
+        if "title" not in ss_columns:
+            conn.execute(text("ALTER TABLE series_sources ADD COLUMN title VARCHAR"))
+        if "is_primary" not in ss_columns:
+            conn.execute(text("ALTER TABLE series_sources ADD COLUMN is_primary BOOLEAN DEFAULT 0"))
+        if "series" in inspect(conn).get_table_names() and "asin" in series_columns:
+            conn.execute(text(
+                "INSERT OR IGNORE INTO series_sources (series_id, asin, title, url, is_primary, added_at) "
+                "SELECT id, UPPER(asin), name, url, 1, CURRENT_TIMESTAMP FROM series WHERE asin IS NOT NULL"
+            ))
+            conn.execute(text(
+                "UPDATE series_sources SET is_primary = 1 "
+                "WHERE EXISTS (SELECT 1 FROM series s WHERE s.id = series_sources.series_id AND UPPER(s.asin) = UPPER(series_sources.asin))"
+            ))
+
     if "user_book_status" in inspect(conn).get_table_names() and "books" in inspect(conn).get_table_names():
         # Clean up any orphaned user_book_status records left behind by deleted books
         conn.execute(text("DELETE FROM user_book_status WHERE book_id NOT IN (SELECT id FROM books)"))

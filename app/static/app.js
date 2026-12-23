@@ -777,11 +777,26 @@ function setupSeriesAbsWatcher() {
   const statusWrap = document.getElementById("abs-series-status-wrap");
   if (!statusWrap) return;
 
-  const returnTo = window.location.pathname;
   const initialLastScanned = statusWrap.getAttribute("data-last-scanned") || "";
   let wasScanning = statusWrap.getAttribute("data-scanning") === "true";
   let pollTimer = null;
   let isChecking = false;
+
+  const scanForm = statusWrap.querySelector(".abs-inline-scan-form");
+  const scanBtn = statusWrap.querySelector(".abs-inline-scan-btn");
+  const activeLabel = scanBtn ? scanBtn.querySelector(".scan-label-active") : null;
+
+  function setButtonProgress(pct) {
+    if (!scanBtn) return;
+    scanBtn.disabled = true;
+    scanBtn.classList.add("is-scanning");
+    const suffix = typeof pct === "number" ? ` (${pct}%)` : "";
+    if (activeLabel) {
+      activeLabel.textContent = `⏳ ABS scanning${suffix}...`;
+    } else {
+      scanBtn.textContent = `⏳ ABS scanning${suffix}...`;
+    }
+  }
 
   async function checkStatus() {
     if (isChecking) return;
@@ -794,16 +809,13 @@ function setupSeriesAbsWatcher() {
       if (!resp.ok) return;
       const data = await resp.json();
       const isScanning = Boolean(data.scanning);
-      const actionWrap = document.getElementById("abs-series-action-wrap");
 
       if (isScanning) {
         wasScanning = true;
-        if (actionWrap) {
-          const pct = data.progress && typeof data.progress.percent === "number" ? ` (${data.progress.percent}%)` : "";
-          actionWrap.innerHTML = `<a href="/account/integrations?return_to=${encodeURIComponent(returnTo)}">⏳ ABS scanning${pct}...</a>`;
-        }
+        const pct = data.progress && typeof data.progress.percent === "number" ? data.progress.percent : null;
+        setButtonProgress(pct);
         if (!pollTimer) {
-          pollTimer = setInterval(checkStatus, 3000);
+          pollTimer = setInterval(checkStatus, 2000);
         }
       } else {
         if (pollTimer) {
@@ -821,8 +833,32 @@ function setupSeriesAbsWatcher() {
     }
   }
 
+  if (scanForm && scanBtn) {
+    scanForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      wasScanning = true;
+      setButtonProgress(null);
+      try {
+        const resp = await fetch(scanForm.action, {
+          method: "POST",
+          headers: { "Accept": "application/json" },
+        });
+        if (!resp.ok && resp.status !== 303) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+      } catch (err) {
+        scanForm.submit();
+        return;
+      }
+      if (!pollTimer) {
+        pollTimer = setInterval(checkStatus, 2000);
+      }
+      checkStatus();
+    });
+  }
+
   if (wasScanning) {
-    pollTimer = setInterval(checkStatus, 3000);
+    pollTimer = setInterval(checkStatus, 2000);
   } else {
     checkStatus();
   }

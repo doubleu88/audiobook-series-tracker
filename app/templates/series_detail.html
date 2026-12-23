@@ -19,7 +19,6 @@
           {% if subscription.muted %}
             <span class="badge badge-unknown" title="Notifications muted">🔇 Muted</span>
           {% endif %}
-          <a href="{{ series.url }}" target="_blank" rel="noopener" style="font-size: 0.85rem; font-weight: normal; margin-left: 0.25rem;" title="View on Audible">Audible ↗</a>
         </h2>
         <p class="meta-muted" style="margin: 0.35rem 0 0; font-size: 0.85rem;">
           {{ released_count }} released &middot; {{ books|length }} total book{{ "s" if books|length != 1 else "" }} &middot;
@@ -35,6 +34,24 @@
             <button class="link" type="submit" style="font-size: 0.85rem; color: var(--accent);">Refresh Audible</button>
           </form>
         </div>
+        <div class="meta-muted" style="margin-top: 0.35rem; display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; font-size: 0.82rem;">
+          <span>Audible sources:</span>
+          {% if series.sources %}
+            {% for src in series.sources %}
+              {% set src_title = (source_titles.get(src.asin) if source_titles else None) or src.title or (series.name if src.is_primary else src.asin) %}
+              <span>{% if not loop.first %}+ {% endif %}<a href="{{ src.url or series.url }}" target="_blank" rel="noopener" title="{{ src_title }}">{{ src.asin }}</a>
+                {% if not src.is_primary %}
+                <form class="inline" method="post" action="/series/{{ series.id }}/sources/{{ src.id }}/delete" style="display:inline;">
+                  <button class="link" type="submit" title="Split {{ src_title }} ({{ src.asin }}) back into its own series" style="font-size:0.78rem; color:var(--muted);">(&times;)</button>
+                </form>
+                {% endif %}
+              </span>
+            {% endfor %}
+          {% else %}
+            <a href="{{ series.url }}" target="_blank" rel="noopener" title="{{ series.name }}">{{ series.asin }}</a>
+          {% endif %}
+          <a href="/series/{{ series.id }}/merge" style="font-size:0.82rem;">Merge with another series&hellip;</a>
+        </div>
         {% if abs_connected %}
         <div class="meta-muted" id="abs-series-status-wrap"
              data-last-scanned="{{ abs_last_scanned_at.strftime('%Y-%m-%d %H:%M UTC') if abs_last_scanned_at else '' }}"
@@ -43,13 +60,13 @@
           <span id="abs-series-last-scanned-text">Last refreshed from Audiobookshelf: {{ abs_last_scanned_at.strftime("%Y-%m-%d") if abs_last_scanned_at else "never" }}</span>
           <span>&middot;</span>
           <span id="abs-series-action-wrap">
-            {% if abs_scanning %}
-            <a href="/account/integrations?return_to=/series/{{ series.id }}">⏳ ABS scanning...</a>
-            {% else %}
-            <a href="/account/integrations?return_to=/series/{{ series.id }}" style="display: inline-flex; align-items: center; gap: 0.25rem;">
-              Update <span class="badge badge-library" style="vertical-align: middle;">✅ In library</span> &rarr;
-            </a>
-            {% endif %}
+            <form method="post" action="/account/library-status/refresh" class="inline abs-inline-scan-form" style="display: inline-flex; align-items: center;">
+              <input type="hidden" name="return_to" value="/series/{{ series.id }}">
+              <button class="btn btn-sm btn-outline abs-inline-scan-btn{% if abs_scanning %} is-scanning{% endif %}" type="submit" {% if abs_scanning %}disabled{% endif %}>
+                <span class="scan-label-idle">🔄 Update <span class="badge badge-library" style="vertical-align: middle;">✅ In library</span></span>
+                <span class="scan-label-active">⏳ ABS scanning (100%)...</span>
+              </button>
+            </form>
           </span>
         </div>
         {% else %}
